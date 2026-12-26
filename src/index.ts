@@ -1,0 +1,74 @@
+/**
+ * The server half: the tools, and the memory that goes into the prompt.
+ *
+ * opencode calls the `context` hook every time it builds a request for the
+ * model. That is the one place where the memory can be added without the
+ * agent having to ask for it: the agent already asked, in the tool call two
+ * turns ago, and it should not have to ask again.
+ */
+import { SystemPart } from "@opencode/ai/effect"
+import type { Plugin } from "@opencode/plugin"
+import { memoryPath, projectScope } from "./paths"
+import { createService, type Service } from "./service"
+import { forgetTool, recallTool, writeTool } from "./tools"
+
+/** How many memories go into the prompt. */
+const DIGEST_LIMIT = 6
+
+export const memoryPlugin: Plugin.Plugin = {
+  id: "opencode-memory",
+  async setup(ctx) {
+    const service = createService(projectScope(ctx.location.project), memoryPath())
+    await ctx.tool.transform((editor) => {
+      editor.add(writeTool(service) as never)
+      editor.add(recallTool(service) as never)
+      editor.add(forgetTool(service) as never)
+    })
+    await ctx.session.hook("context", async (request) => {
+      const query = lastUserText(request.messages)
+      if (!query) return
+      const digest = service.digest(query, DIGEST_LIMIT)
+      if (!digest) return
+      request.system.push(SystemPart.make(`## Memory\n\n${digest}`))
+    })
+    return () => {
+      service.close()
+    }
+  },
+}
+
+export default memoryPlugin
+
+/**
+ * The text of the last user message.
+ *
+ * The memory that matters is the memory about what is being asked now, so
+ * the query is the user's own words.
+ */
+export function lastUserText(messages: readonly { role?: string; content?: unknown }[]): string {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message?.role !== "user") continue
+    return textOf(message.content)
+  }
+  return ""
+}
+
+/** The text of a message content, which is a list of parts. */
+function textOf(content: unknown): string {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  const parts: string[] = []
+  for (const part of content) {
+    if (typeof part === "string") {
+      parts.push(part)
+      continue
+    }
+    if (part && typeof part === "object" && "text" in part && typeof (part as { text?: unknown }).text === "string") {
+      parts.push((part as { text: string }).text)
+    }
+  }
+  return parts.join(" ").trim()
+}
+
+export type { Service }

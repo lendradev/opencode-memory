@@ -1,0 +1,265 @@
+/**
+ * The policy: which tier, which scope, how long it lives, and when it is written.
+ *
+ * The service sits between the tools and the store. It owns the write queue -
+ * an agent that writes three notes in a row should cost one transaction, not
+ * three - and the digest cache, so a session that turns ten times in a minute
+ * reads the memory once.
+ */
+import { randomUUID } from "node:crypto"
+import { openStore, type NewItem, type Store } from "./db"
+import { GLOBAL_SCOPE } from "./paths"
+import {
+  countByTier,
+  findDuplicate,
+  KIND_MIN_HOURS,
+  listRecent,
+  overlap,
+  remove,
+  search,
+  tokenize,
+  touch,
+  TTL_HOURS,
+  type Hit,
+  type Item,
+  type Tier,
+} from "./store"
+
+export interface WriteInput {
+  title: string
+  body: string
+  tier: Tier
+  kind: string
+  tags: string[]
+  /** How long the item lives, in hours. Overrides the tier default. */
+  ttl_hours?: number
+  /** `global` puts the item in every project. Long tier only. */
+  scope: "project" | "global"
+  session_id: string
+}
+
+export interface WriteResult {
+  id: string
+  /** True when an item with the same content already existed. */
+  duplicate: boolean
+  duplicate_of?: string
+}
+
+/**
+ * One item as it is waiting to be written.
+ *
+ * The queue holds the item itself, because a duplicate check reads the
+ * database - and a queued item is not in the database yet.
+ */
+interface Queued {
+  item: NewItem
+  tokens: Set<string>
+}
+
+/** How often the queue is flushed, in milliseconds. */
+const FLUSH_INTERVAL_MS = 2000
+/** How many queued writes force a flush. */
+const FLUSH_THRESHOLD = 20
+/** How long a cached digest stays valid, in milliseconds. */
+const DIGEST_TTL_MS = 30_000
+/** The overlap above which two memories are the same memory. */
+const DUPLICATE_THRESHOLD = 0.85
+/** How often expired memories are removed from the file, in milliseconds. */
+const PRUNE_INTERVAL_MS = 15 * 60 * 1000
+
+export interface Service {
+  readonly store: Store
+  readonly project_id: string
+  write(input: WriteInput): WriteResult
+  recall(query: string, options: { tier?: Tier; limit?: number }): Hit[]
+  /** The most recent memories, newest first. This is how an agent finds an id. */
+  recent(options: { tier?: Tier; limit?: number }): Item[]
+  forget(id: string): boolean
+  /** The digest of the memories worth injecting into a prompt. */
+  digest(query: string, limit: number): string
+  stats(): { short: number; long: number; expired: number; queued: number }
+  flush(): void
+  close(): void
+}
+
+/**
+ * Opens the memory service for one project.
+ *
+ * The store is opened once per plugin instance. The project id is the one
+ * opencode derived from the workspace path, so a memory written in one
+ * project is never served to another.
+ */
+export function createService(project_id: string, path: string): Service {
+  const store = openStore(path)
+  const queue: Queued[] = []
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let pruneTimer: ReturnType<typeof setInterval> | undefined
+  let digestCache: { key: string; value: string; at: number } | undefined
+
+  // Expired memories are removed when the plugin starts and every so often
+  // after it. Without this the file only ever grows: the expiry stops the
+  // memory from being served, but it stays on disk.
+  const prune = () => {
+    try {
+      store.prune(Math.floor(Date.now() / 1000))
+    } catch {
+      // A locked file is not a reason to break the session.
+    }
+  }
+  prune()
+  pruneTimer = setInterval(prune, PRUNE_INTERVAL_MS)
+  pruneTimer.unref?.()
+
+  const flush = () => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    if (queue.length === 0) return
+    const batch = queue.splice(0, queue.length)
+    store.writeBatch(batch.map((entry) => entry.item))
+  }
+
+  const schedule = () => {
+    if (timer) return
+    timer = setTimeout(() => {
+      timer = undefined
+      flush()
+    }, FLUSH_INTERVAL_MS)
+    timer.unref?.()
+  }
+
+  const write = (input: WriteInput): WriteResult => {
+    const now = Math.floor(Date.now() / 1000)
+    const tier = input.tier
+    const scope = input.scope === "global" && tier === "long" ? GLOBAL_SCOPE : project_id
+    const tierHours = TTL_HOURS[tier]
+    // Knowledge lives longer than a note, whatever tier it was filed under:
+    // a week at the very least, so a week of not working does not lose it.
+    const floor = KIND_MIN_HOURS[input.kind] ?? 0
+    const ttl = Math.max(
+      input.ttl_hours && input.ttl_hours > 0 ? input.ttl_hours : tierHours,
+      floor,
+    )
+    const tokens = tokenize(`${input.title} ${input.body}`)
+    const duplicate = findDuplicate(store, { title: input.title, body: input.body }, { project_id: scope, now })
+    if (duplicate) return { id: duplicate.id, duplicate: true, duplicate_of: duplicate.id }
+    // A queued item is not in the file yet, so the duplicate check cannot see
+    // it. Two writes of the same memory in one flush window would both land.
+    for (const entry of queue) {
+      if (overlap(tokens, entry.tokens) > DUPLICATE_THRESHOLD) {
+        return { id: entry.item.id, duplicate: true, duplicate_of: entry.item.id }
+      }
+    }
+    const item: NewItem = {
+      id: randomUUID(),
+      tier,
+      kind: input.kind,
+      title: input.title,
+      body: input.body,
+      tags: input.tags,
+      project_id: scope,
+      session_id: input.session_id,
+      created_at: now,
+      updated_at: now,
+      expires_at: now + Math.floor(ttl * 3600),
+      ttl_hours: Math.floor(ttl),
+    }
+    queue.push({ item, tokens })
+    if (queue.length >= FLUSH_THRESHOLD) flush()
+    else schedule()
+    digestCache = undefined
+    return { id: item.id, duplicate: false }
+  }
+
+  const recall = (query: string, options: { tier?: Tier; limit?: number } = {}): Hit[] => {
+    // A queued write is not in the file yet, so a recall right after a write
+    // would miss it. The queue is flushed first: the agent's own memory has
+    // to be readable by the agent.
+    flush()
+    const now = Math.floor(Date.now() / 1000)
+    const tiers = options.tier ? [options.tier] : (["short", "long"] as const)
+    const hits = search(store, query, {
+      project_id,
+      tiers: [...tiers],
+      limit: options.limit ?? 5,
+      now,
+    })
+    // A recalled memory is a memory that proved useful, so it is given more
+    // life. A memory nobody recalls runs out and is pruned.
+    for (const hit of hits) touch(store, hit.item.id, now, hit.item.ttl_hours)
+    return hits
+  }
+
+  const recent = (options: { tier?: Tier; limit?: number } = {}): Item[] => {
+    flush()
+    const now = Math.floor(Date.now() / 1000)
+    const tiers = options.tier ? [options.tier] : (["short", "long"] as const)
+    const items = listRecent(store, {
+      project_id,
+      limit: options.limit ?? 5,
+      now,
+      tiers: [...tiers],
+    })
+    return items
+  }
+
+  const digest = (query: string, limit: number): string => {
+    const key = `${query}\u0000${limit}`
+    const now = Date.now()
+    if (digestCache && digestCache.key === key && now - digestCache.at < DIGEST_TTL_MS) return digestCache.value
+    const hits = recall(query, { limit })
+    const value = format(hits)
+    digestCache = { key, value, at: now }
+    return value
+  }
+
+  const forget = (id: string): boolean => {
+    const removed = remove(store, id)
+    if (removed) digestCache = undefined
+    return removed
+  }
+
+  const stats = () => {
+    const now = Math.floor(Date.now() / 1000)
+    const counts = countByTier(store, project_id, now)
+    return { ...counts, queued: queue.length }
+  }
+
+  return {
+    store,
+    project_id,
+    write,
+    recall,
+    recent,
+    forget,
+    digest,
+    stats,
+    flush,
+    close() {
+      flush()
+      if (pruneTimer) clearInterval(pruneTimer)
+      store.close()
+    },
+  }
+}
+
+/**
+ * The digest of the memories: the lines that go into the prompt.
+ *
+ * One line per memory, with the tier marked, so the model can tell a note
+ * that expires tomorrow from a fact that outlives the project.
+ */
+export function format(hits: readonly Hit[]): string {
+  if (hits.length === 0) return ""
+  const lines = hits.map((hit) => {
+    const marker = hit.item.tier === "short" ? "[note]" : "[mem]"
+    const body = hit.item.body.replace(/\s+/g, " ").trim()
+    const text = body.length > 400 ? `${body.slice(0, 400)}…` : body
+    return `- ${marker} ${hit.item.title}: ${text}`
+  })
+  return lines.join("\n")
+}
+
+/** Removes one item. Kept separate so the service does not import the whole store surface. */
+export type { Item } from "./store"
