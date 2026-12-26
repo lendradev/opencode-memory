@@ -18,7 +18,7 @@ Dokumentasi lengkap cara pakai: [`docs/USAGE.md`](docs/USAGE.md).
 | Long tier | fakta & pelajaran, 365 hari |
 | Knowledge (`fact`, `lesson`, `decision`, `procedure`, `cache`) | minimal 7 hari, apa pun tier-nya |
 | Scope | project id opencode (hash lokasi workspace) |
-| Tool | `memory_write`, `memory_recall`, `memory_forget` |
+| Tool | `memory_write`, `memory_recall`, `memory_feedback`, `memory_forget` |
 
 ## Pasang
 
@@ -47,7 +47,7 @@ Restart opencode.
 
 ```bash
 bun install
-bun test          # 22 test
+bun test          # 28 test
 bun run typecheck # tsc --noEmit
 ```
 

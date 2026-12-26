@@ -28,7 +28,9 @@ CREATE TABLE IF NOT EXISTS items (
   expires_at  INTEGER NOT NULL,
   ttl_hours   INTEGER NOT NULL DEFAULT 24,
   use_count   INTEGER NOT NULL DEFAULT 0,
-  last_used   INTEGER NOT NULL DEFAULT 0
+  last_used   INTEGER NOT NULL DEFAULT 0,
+  feedback    INTEGER NOT NULL DEFAULT 0,
+  corrected_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS items_scope ON items(project_id, tier, expires_at);
@@ -81,9 +83,35 @@ function migrate(db: Database): void {
   const rows = db.query("PRAGMA table_info(items)").all() as Array<{ name: string }>
   for (const row of rows) columns.add(row.name)
   if (columns.size === 0) return
+  let changed = false
   if (!columns.has("ttl_hours")) {
     db.exec("ALTER TABLE items ADD COLUMN ttl_hours INTEGER NOT NULL DEFAULT 24")
+    changed = true
   }
+  if (!columns.has("feedback")) {
+    db.exec("ALTER TABLE items ADD COLUMN feedback INTEGER NOT NULL DEFAULT 0")
+    changed = true
+  }
+  if (!columns.has("corrected_at")) {
+    db.exec("ALTER TABLE items ADD COLUMN corrected_at INTEGER NOT NULL DEFAULT 0")
+    changed = true
+  }
+  // A file that needed a column is a file written by an older version. Its
+  // rows were written before the triggers existed, so the search index has
+  // the rows but not their tokens: a search finds nothing. The rebuild is
+  // the standard FTS5 rebuild, and it is what makes those rows findable.
+  if (changed) reindex(db)
+}
+
+/**
+ * Puts every item into the search index.
+ *
+ * The rebuild is the standard FTS5 rebuild: delete everything from the index
+ * and insert it again from the table.
+ */
+function reindex(db: Database): void {
+  db.exec("INSERT INTO items_fts(items_fts) VALUES('rebuild')")
+  db.exec("INSERT INTO items_tri(items_tri) VALUES('rebuild')")
 }
 
 /** The database one store owns. */

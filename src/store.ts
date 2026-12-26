@@ -27,6 +27,10 @@ export interface Item {
   ttl_hours: number
   use_count: number
   last_used: number
+  /** The net outcome of the feedback on this memory. */
+  feedback: number
+  /** When the memory was last corrected, as epoch seconds. */
+  corrected_at: number
 }
 
 export interface Hit {
@@ -73,8 +77,23 @@ const RECENCY_HALF_LIFE_DAYS = 60.0
 const USAGE_HALF_LIFE_DAYS = 45.0
 /** What one recall adds to an item's score. */
 const USAGE_REINFORCEMENT = 0.15
-/** The cap on the total reinforcement from usage. */
-const USAGE_REINFORCEMENT_CAP = 1.5
+/**
+ * The ceiling on the reinforcement from usage.
+ *
+ * The ceiling is high on purpose. A flat low cap makes the reinforcement
+ * useless: an item recalled twenty times scores the same as one recalled
+ * ten times, and the signal that it keeps proving useful is lost. The cap
+ * only exists so that use can never outweigh the match itself.
+ */
+const USAGE_REINFORCEMENT_CAP = 12.0
+/** What one "useful" feedback adds to an item's score. */
+const FEEDBACK_USEFUL = 1.0
+/** What one "dead end" feedback takes off an item's score. */
+const FEEDBACK_DEAD_END = -1.0
+/** What one "corrected" feedback takes off an item's score. */
+const FEEDBACK_CORRECTED = -3.0
+/** Half-life of the feedback weight, in days. */
+const FEEDBACK_HALF_LIFE_DAYS = 90.0
 
 /**
  * The token set of an item, cached by a hash of its title and body.
@@ -179,7 +198,7 @@ export function search(
   const rows = store.db
     .query(
       `SELECT i.id, i.tier, i.kind, i.title, i.body, i.tags, i.project_id, i.session_id,
-              i.created_at, i.updated_at, i.expires_at, i.ttl_hours, i.use_count, i.last_used,
+              i.created_at, i.updated_at, i.expires_at, i.ttl_hours, i.use_count, i.last_used, i.feedback, i.corrected_at,
               bm25(items_fts, ?, ?, ?) AS rank
          FROM items_fts
          JOIN items i ON i.rowid = items_fts.rowid
@@ -199,7 +218,7 @@ export function search(
     const triRows = store.db
       .query(
         `SELECT i.id, i.tier, i.kind, i.title, i.body, i.tags, i.project_id, i.session_id,
-                i.created_at, i.updated_at, i.expires_at, i.ttl_hours, i.use_count, i.last_used,
+                i.created_at, i.updated_at, i.expires_at, i.ttl_hours, i.use_count, i.last_used, i.feedback, i.corrected_at,
                 bm25(items_tri) AS rank
            FROM items_tri
            JOIN items i ON i.rowid = items_tri.rowid
@@ -242,17 +261,20 @@ function toHit(row: Record<string, unknown>, now: number): Hit {
     ttl_hours: Number(row.ttl_hours ?? 24),
     use_count: Number(row.use_count),
     last_used: Number(row.last_used),
+    feedback: Number(row.feedback ?? 0),
+    corrected_at: Number(row.corrected_at ?? 0),
   }
   // bm25 is negative, and the more negative it is the better the match.
   return { item, relevance: -Number(row.rank ?? 0), score: 0 }
 }
 
 /**
- * The ranking score: lexical relevance, decayed recency and usage.
+ * The ranking score: lexical relevance, decayed recency, usage and feedback.
  *
  * The relevance carries the match; recency breaks a tie between two items
- * that match equally well, and the usage reward keeps an item that keeps
- * proving useful in front.
+ * that match equally well, the usage reward keeps an item that keeps
+ * proving useful in front, and the feedback pushes a memory that was found
+ * to be wrong down.
  */
 export function score(item: Item, relevance: number, now: number): number {
   const ageDays = Math.max(0, (now - item.updated_at) / 86_400_000)
@@ -261,8 +283,26 @@ export function score(item: Item, relevance: number, now: number): number {
   const reinforcement =
     item.use_count <= 0
       ? 0
-      : Math.min(USAGE_REINFORCEMENT_CAP, item.use_count * USAGE_REINFORCEMENT * Math.pow(0.5, usageAgeDays / USAGE_HALF_LIFE_DAYS))
-  return relevance + recency + reinforcement
+      : Math.min(
+          USAGE_REINFORCEMENT_CAP,
+          item.use_count * USAGE_REINFORCEMENT * Math.pow(0.5, usageAgeDays / USAGE_HALF_LIFE_DAYS),
+        )
+  return relevance + recency + reinforcement + feedbackWeight(item.feedback, item.corrected_at, now)
+}
+
+/**
+ * The weight of the feedback on an item.
+ *
+ * The feedback is a sum: one "useful" adds, one "dead end" takes, one
+ * "corrected" takes more. A correction also ages: the longer ago the memory
+ * was corrected, the less the demotion counts, because the world may have
+ * moved on and the memory may be right again.
+ */
+export function feedbackWeight(feedback: number, correctedAt: number, now: number): number {
+  if (feedback === 0) return 0
+  const ageDays = Math.max(0, (now - correctedAt) / 86_400_000)
+  const decay = correctedAt > 0 ? Math.pow(0.5, ageDays / FEEDBACK_HALF_LIFE_DAYS) : 1
+  return feedback * decay
 }
 
 /**
@@ -314,7 +354,7 @@ export function findDuplicate(
   const scopeClause = options.project_id === GLOBAL_SCOPE ? "project_id = 'global'" : "(project_id = ? OR project_id = 'global')"
   const rows = store.db
     .query(
-      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used
+      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at
          FROM items
         WHERE ${scopeClause} AND expires_at > ?`,
     )
@@ -360,7 +400,7 @@ export function listRecent(
   const tierFilter = options.tiers.map(() => "?").join(",")
   const rows = store.db
     .query(
-      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used
+      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at
          FROM items
         WHERE (project_id = ? OR project_id = 'global')
           AND expires_at > ?
@@ -372,7 +412,52 @@ export function listRecent(
   return rows.map((row) => toHit(row, options.now).item)
 }
 
-/** Removes one item. Returns whether it was there. */
+/**
+ * The net feedback on an item.
+ *
+ * "useful" adds, "dead end" takes, "corrected" takes more and marks the
+ * memory as corrected. The net value is what the ranking reads.
+ */
+export type FeedbackOutcome = "useful" | "dead_end" | "corrected"
+
+/** What one outcome does to the net feedback. */
+export const FEEDBACK_WEIGHT: Record<FeedbackOutcome, number> = {
+  useful: FEEDBACK_USEFUL,
+  dead_end: FEEDBACK_DEAD_END,
+  corrected: FEEDBACK_CORRECTED,
+}
+
+/**
+ * Records the outcome of a memory that was used.
+ *
+ * A corrected memory is demoted and its life is shortened: a memory that
+ * turned out to be wrong should not sit in the ranking for another year.
+ */
+export function recordFeedback(
+  store: Store,
+  id: string,
+  outcome: FeedbackOutcome,
+  now: number,
+): { feedback: number; expires_at: number } | undefined {
+  const row = store.db.query("SELECT feedback, corrected_at, expires_at, ttl_hours FROM items WHERE id = ?").get(id) as
+    | { feedback: number; corrected_at: number; expires_at: number; ttl_hours: number }
+    | null
+  if (!row) return undefined
+  const feedback = Number(row.feedback ?? 0) + FEEDBACK_WEIGHT[outcome]
+  const corrected = outcome === "corrected" ? now : Number(row.corrected_at ?? 0)
+  // A corrected memory is given a week, not a year: it may be right again
+  // after a change, but it must not keep its old place in the ranking.
+  const ttl = outcome === "corrected" ? 24 * 7 : Number(row.ttl_hours ?? 24)
+  const expires = outcome === "corrected" ? now + ttl * 3600 : Number(row.expires_at)
+  store.db
+    .query("UPDATE items SET feedback = ?, corrected_at = ?, expires_at = ?, ttl_hours = ? WHERE id = ?")
+    .run(feedback, corrected, expires, ttl, id)
+  return { feedback, expires_at: expires }
+}
+
+/**
+ * Removes one item. Returns whether it was there.
+ */
 export function remove(store: Store, id: string): boolean {
   const result = store.db.query("DELETE FROM items WHERE id = ?").run(id)
   return Number(result.changes) > 0

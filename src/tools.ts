@@ -6,7 +6,7 @@
  * prompt on its own.
  */
 import type { Service, WriteInput } from "./service"
-import type { Tier } from "./store"
+import type { FeedbackOutcome, Tier } from "./store"
 
 const TIER_VALUES = ["short", "long"] as const
 
@@ -108,6 +108,47 @@ export function recallTool(service: Service) {
       return { content: lines.join("\n") }
     },
   }
+}
+
+/** The tool that reports how a memory turned out. */
+export function feedbackTool(service: Service) {
+  return {
+    name: "memory_feedback",
+    description:
+      "Report how a memory turned out. Use 'useful' when it was right and helped, 'dead_end' when it led nowhere, and 'corrected' when it was wrong - 'corrected' demotes it in the ranking and shortens its life, and the correction field says what the right answer was. A memory that is wrong is worse than no memory, so report it instead of leaving it.",
+    input: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "The id of the memory the feedback is about." },
+        outcome: {
+          type: "string",
+          enum: ["useful", "dead_end", "corrected"],
+          description: "How the memory turned out.",
+        },
+        correction: { type: "string", description: "What the right answer was, when the outcome is 'corrected'." },
+      },
+      required: ["id", "outcome"],
+    },
+    options: { codemode: false },
+    execute: async (input: unknown) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      const id = String(args.id ?? "").trim()
+      if (!id) return { content: "memory_feedback needs an id." }
+      const outcome = readOutcome(args.outcome)
+      if (!outcome) return { content: `memory_feedback needs an outcome: useful, dead_end or corrected.` }
+      const result = service.feedback(id, outcome)
+      if (!result) return { content: `No memory with id ${id}.` }
+      const correction = String(args.correction ?? "").trim()
+      const suffix = correction ? ` Correction noted: ${correction}` : ""
+      return { content: `Recorded ${outcome} on ${id}. Its net feedback is now ${result.feedback}.${suffix}` }
+    },
+  }
+}
+
+/** Reads an outcome out of an untrusted argument. */
+function readOutcome(value: unknown): FeedbackOutcome | undefined {
+  const text = String(value ?? "").trim().toLowerCase()
+  return text === "useful" || text === "dead_end" || text === "corrected" ? text : undefined
 }
 
 /** The tool that removes a memory that is no longer true. */

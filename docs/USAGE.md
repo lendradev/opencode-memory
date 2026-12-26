@@ -104,8 +104,43 @@ yang tidak bisa mendapatkan id tidak bisa menghapus memori yang salah.
 
 Pencarian: FTS5 dengan token `porter unicode61` (cocok kata utuh), dengan
 fallback trigram (cocok substring ≥3 karakter) kalau tidak ada kata utuh yang
-cocok. Ranking: relevansi bm25 + recency (half-life 60 hari) + reinforcement
-pakai (0.15/use, cap 1.5).
+cocok.
+
+Ranking: `relevansi bm25 + recency (half-life 60 hari) + reinforcement pakai
+(0.15 per pakai, half-life 45 hari, cap 12) + bobot feedback (half-life 90
+hari)`.
+
+Cap reinforcement sengaja tinggi (12, bukan 1.5). Dengan cap rendah, item
+yang dipanggil 20 kali skornya sama dengan item yang dipanggil 10 kali —
+sinyal "ini terus berguna" hilang, dan memori yang salah bisa tetap di ranking
+atas hanya karena sering muncul. Cap 12 membuat reinforce berarti, tapi
+pakai tidak pernah mengalahkan kecocokan itu sendiri.
+
+### `memory_feedback`
+
+Melaporkan bagaimana sebuah memori berakhir. Ini yang membuat memori membaik
+seiring waktu: memori yang salah didemoti, bukan dibiarkan menduduki ranking.
+
+```json
+{ "id": "8f3a...", "outcome": "corrected", "correction": "the parser lives in internal/parser" }
+```
+
+| Field | Wajib | Arti |
+|---|---|---|
+| `id` | ya | Id memori yang diberiumasukan |
+| `outcome` | ya | `useful`, `dead_end`, atau `corrected` |
+| `correction` | tidak | Jawaban yang benar, saat outcome `corrected` |
+
+| Outcome | Efek |
+|---|---|
+| `useful` | menaikkan bobot +1.0 |
+| `dead_end` | menurunkan bobot -1.0 |
+| `corrected` | menurunkan bobot -3.0, menandai memori sebagai dikoreksi, dan **mengubah TTL-nya jadi 7 hari** |
+
+Bobot koreksi menua: semakin lama sejak dikoreksi, semakin kecil pengaruhnya,
+karena dunia bisa sudah berubah dan memorinya bisa jadi benar lagi. TTL 7 hari
+memastikan memori yang dikoreksi tidak langsung kedaluwarsa — tapi juga tidak
+bertahan tahun di posisi lamanya.
 
 ### `memory_forget`
 
@@ -162,7 +197,10 @@ Aturan praktis untuk agent:
    `kind: "cache"`, `scope: "global"` kalau faktanya berlaku lintas project.
 3. **Write note** kalau sedang jalan dan perlu ingat sesuatu 12 jam ke depan:
    rencana, path yang sudah dicek, pertanyaan yang belum terjawab.
-4. **Forget** kalau memori ternyata keliru.
+4. **Feedback** kalau sebuah memori ternyata berguna (`useful`), lead
+   nowhere (`dead_end`), atau salah (`corrected`). Memory yang salah lebih
+   buruk daripada tidak ada memori — laporkan, jangan dibiarkan.
+5. **Forget** kalau memori sudah tidak berlaku sama sekali.
 
 ## 8. Integrasi ke skill pack atau agent lain
 
@@ -191,7 +229,19 @@ const tools = [
     },
     // -> "Stored as <uuid> in the <tier> tier."
   },
-  { name: "memory_forget", input: { id: "uuid" } },
+  {
+    name: "memory_forget",
+    input: { id: "uuid" },
+  },
+  {
+    name: "memory_feedback",
+    input: {
+      id: "uuid",
+      outcome: '"useful" | "dead_end" | "corrected"',
+      correction: "string",
+    },
+    // -> "Recorded corrected on <id>. Its net feedback is now -3. Correction noted: ..."
+  },
 ]
 ```
 
@@ -216,10 +266,17 @@ diarahkan ke tool ini:
 
 - `aimem recall "<query>" --scope all` → `memory_recall({ query: "<query>" })`
 - `aimem remember "<title>" --body "<detail>"` → `memory_write({ title, body, tier: "long", kind: "fact" })`
-- `aimem feedback <id> useful` → `memory_write` dengan `kind: "lesson"` (tulis
-  pembelajarannya sebagai memori baru)
+- `aimem feedback <id> useful` → `memory_feedback({ id, outcome: "useful" })`
+- `aimem feedback <id> dead_end` → `memory_feedback({ id, outcome: "dead_end" })`
+- `aimem feedback <id> corrected --correction "..."` →
+  `memory_feedback({ id, outcome: "corrected", correction: "..." })`
 
 Format entri tetap sama: judul satu kalimat, body berisi detail, tag 2-5.
+
+Perbedaan penting dari `aimem`: di sini `useful` dan `dead_end` **langsung
+menggeser ranking**, dan `corrected` juga mengubah TTL memori jadi 7 hari.
+Jadi `aimem feedback` tidak sekadar catatan historis — di sini itu menjadi
+sinyal yang dipakai.
 
 ### Untuk agent yang menulis plugin sendiri
 

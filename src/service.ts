@@ -15,11 +15,13 @@ import {
   KIND_MIN_HOURS,
   listRecent,
   overlap,
+  recordFeedback,
   remove,
   search,
   tokenize,
   touch,
   TTL_HOURS,
+  type FeedbackOutcome,
   type Hit,
   type Item,
   type Tier,
@@ -75,6 +77,8 @@ export interface Service {
   /** The most recent memories, newest first. This is how an agent finds an id. */
   recent(options: { tier?: Tier; limit?: number }): Item[]
   forget(id: string): boolean
+  /** The outcome of a memory that was used: useful, dead end, or corrected. */
+  feedback(id: string, outcome: FeedbackOutcome): { feedback: number; expires_at: number } | undefined
   /** The digest of the memories worth injecting into a prompt. */
   digest(query: string, limit: number): string
   stats(): { short: number; long: number; expired: number; queued: number }
@@ -220,6 +224,12 @@ export function createService(project_id: string, path: string): Service {
     return removed
   }
 
+  const feedback = (id: string, outcome: FeedbackOutcome): { feedback: number; expires_at: number } | undefined => {
+    const result = recordFeedback(store, id, outcome, Math.floor(Date.now() / 1000))
+    if (result) digestCache = undefined
+    return result
+  }
+
   const stats = () => {
     const now = Math.floor(Date.now() / 1000)
     const counts = countByTier(store, project_id, now)
@@ -233,6 +243,7 @@ export function createService(project_id: string, path: string): Service {
     recall,
     recent,
     forget,
+    feedback,
     digest,
     stats,
     flush,

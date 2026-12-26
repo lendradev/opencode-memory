@@ -10,7 +10,7 @@ import { SystemPart } from "@opencode/ai/effect"
 import type { Plugin } from "@opencode/plugin"
 import { memoryPath, projectScope } from "./paths"
 import { createService, type Service } from "./service"
-import { forgetTool, recallTool, writeTool } from "./tools"
+import { forgetTool, recallTool, writeTool, feedbackTool } from "./tools"
 
 /** How many memories go into the prompt. */
 const DIGEST_LIMIT = 6
@@ -23,6 +23,7 @@ export const memoryPlugin: Plugin.Plugin = {
       editor.add(writeTool(service) as never)
       editor.add(recallTool(service) as never)
       editor.add(forgetTool(service) as never)
+      editor.add(feedbackTool(service) as never)
     })
     await ctx.session.hook("context", async (request) => {
       const query = lastUserText(request.messages)
