@@ -24,7 +24,8 @@ Dokumentasi lengkap cara pakai: [`docs/USAGE.md`](docs/USAGE.md).
 ## Pasang
 
 ```bash
-cp -r /path/to/opencode-memory ~/.config/opencode/plugins/opencode-memory
+git clone https://github.com/lendradev/opencode-memory.git \
+  ~/.config/opencode/plugins/opencode-memory
 cd ~/.config/opencode/plugins/opencode-memory && bun install
 ```
 

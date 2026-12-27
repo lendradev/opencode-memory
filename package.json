@@ -10,6 +10,11 @@
     "memory",
     "agent-memory"
   ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lendradev/opencode-memory.git"
+  },
+  "homepage": "https://github.com/lendradev/opencode-memory",
   "exports": {
     ".": "./src/index.ts",
     "./tui": "./src/tui.tsx"

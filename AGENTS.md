@@ -1,21 +1,23 @@
 # AGENTS.md — OpenCode Memory Plugin
 
-Aturan untuk AI agent di project ini (dibuat 2026-12-26). Baca sekali di awal sesi, lalu ikuti. Instruksi user di chat selalu menang jika bertentangan dengan file ini; sebutkan itu dalam satu baris.
+Aturan untuk AI agent yang mengerjakan repo ini. Baca sekali di awal sesi, lalu ikuti. Instruksi user di chat selalu menang jika bertentangan dengan file ini; sebutkan itu dalam satu baris.
 
 ## 1. Struktur dan aturan dasar
 
 ```
 <project-root>/           # source code + repo git (satu-satunya repo)
 ├── AGENTS.md
+├── LICENSE
 ├── README.md
-└── ...                    # struktur sesuai stack
+├── docs/USAGE.md         # dokumentasi cara pakai
+├── src/
+└── test/
 ```
 
 - **Kode + git di root project.** Repo git ada di root, bukan di subfolder.
-- **Dokumen internal di luar repo git.** Lokasi sebenarnya dibaca dari env var `PROJECT_DOCS_ROOT` (folder dokumen internal project ini): rencana → `plans/`, dokumentasi → `docs/`. Jangan menaruh dokumen internal di root project, dan jangan menaruh kode di folder dokumen.
-- Kalau env var `PROJECT_DOCS_ROOT` tidak ada di sesi ini, tanyakan lokasinya ke user sebelum menulis dokumen apa pun.
-- **Sepanjang file ini, `plans/` dan `docs/` berarti folder dokumen internal project ini.** Path relatif lain (mis. `src/`, `cmd/`) berarti path di root project.
-- Commit hanya jika user meminta atau sudah disepakati di rencana. Pesan commit jelas (`feat:`, `fix:`, `docs:`, `chore:`).
+- **Dokumen internal project ini hidup di luar repo git**, di folder dokumen internal yang ditandai env var `PROJECT_DOCS_ROOT`. Path absolut tidak pernah ditulis ke file repo; nama variabel saja yang disebut.
+- **Sepanjang file ini, `plans/` dan `docs/` di luar `docs/` repo berarti folder dokumen internal project ini.**
+- Commit hanya jika user meminta atau sudah disepakati di rencana. Pesan commit mengikuti Semantic Commit dalam bahasa Inggris, dengan identitas `Lendra <git@lendra.eu.org>` dan trailer atribusi AI.
 - Butuh persetujuan eksplisit: push, force push, `reset --hard`, `rm -rf`, drop/hapus data, ganti/hapus file user, menambah dependency besar.
 - Edit minimal dan terarah. Jangan menulis ulang file utuh atau memformat ulang kode yang tidak disentuh.
 
@@ -43,42 +45,38 @@ Jangan memindai seluruh repo kecuali tugasnya membutuhkan. Cari dengan target (n
 - Nama `NN-topik.md` berurutan. Front matter: `title`, `date`, `status: draft | approved | done`.
 - Isi: tujuan, ruang lingkup (termasuk yang bukan tujuan), langkah, risiko, kriteria selesai.
 - **Wajib ada rencana yang disetujui user sebelum implementasi** jika perubahan menyentuh: lebih dari 3 berkas, dependency baru, skema DB atau kontrak API, auth/keamanan, atau arsitektur. Perubahan kecil langsung dikerjakan.
-- Alur: `draft` → user menyetujui → implementasi di root project → perbarui `docs/` → tandai `done`.
+- Alur: `draft` → user menyetujui → implementasi di root project → perbarui dokumentasi → tandai `done`.
 
-## 5. Dokumentasi (`docs/`) — dibaca sebelum menulis dokumentasi baru
+## 5. Dokumentasi
 
-- Lokasi: `docs/` · riset: `docs/research/` · keputusan final (ADR): `docs/adr/` · desain: `docs/design/`
-- Penamaan: `kebab-case.md`; riset `YYYY-MM-DD-topik.md`; ADR `NNNN-judul.md`
-- Format: Markdown. Bahasa: Bahasa Indonesia (istilah teknis tetap Inggris).
-- Front matter: `title`, `date`, `status`, `owner`, `tags`
-- Indeks: selalu perbarui `docs/README.md` setelah menambah, mengganti nama, atau mengubah status dokumen.
-- Kebijakan kode saat riset: **read-only** terhadap root project. Boleh menulis hanya ke folder dokumen (dan `plans/` bila diminta). Eksperimen (spike) hanya di `spikes/` pada branch `spike/<topik>`, tanpa merge ke `main` tanpa persetujuan.
+- Dokumentasi yang dibaca user ada di `docs/` repo: `docs/USAGE.md` adalah cara pakai lengkap.
+- Penamaan: `kebab-case.md`. Format: Markdown.
+- Indeks: perbarui README dan `docs/USAGE.md` setiap kali ada tool atau perilaku yang berubah.
 - Status dokumen baru: `draft`. Dokumen yang digantikan diberi `superseded` dan ditautkan dua arah, tidak dihapus.
+- Dokumentasi internal project (rencana, riset, catatan investigasi) hidup di folder dokumen internal project, di luar repo git.
 
-## 6. Stack dan perintah (isi; agent membaca ini sebelum menyentuh kode)
+## 6. Stack dan perintah
 
 | Item | Nilai |
 |---|---|
-| Bahasa / framework | `<isi>` |
-| Package manager | `<isi>` |
-| Install | `<isi>` |
-| Dev server | `<isi>` |
-| Build | `<isi>` |
-| Lint / type-check | `<isi>` |
-| Test | `<isi>` |
-| Database / layanan | `<isi>` |
-| Design tokens / komponen | `<isi, mis. src/styles/tokens.css>` |
-| Target platform / browser | `<isi>` |
-| Kepatuhan (GDPR, UU PDP, PCI, dll.) | `<isi atau "tidak ada">` |
-
-Jika masih `<isi>` dan root project sudah berisi kode: simpulkan dari file konfigurasi, usulkan isian ke user, jangan mengubah file ini tanpa persetujuan.
+| Bahasa / framework | TypeScript, Bun |
+| Package manager | bun |
+| Install | `bun install` |
+| Dev server | tidak ada; plugin dimuat oleh opencode |
+| Build | tidak ada; plugin-TypeScript dimuat langsung |
+| Lint / type-check | `bun run typecheck` (tsc --noEmit) |
+| Test | `bun test` |
+| Database / layanan | SQLite lewat `bun:sqlite`, file di `$HOME/.opencode/memories/memory.db` |
+| Design tokens / komponen | tidak ada; satu panel TUI di `src/tui.tsx` |
+| Target platform / browser | Node/Bun, opencode 2.6.6+ |
+| Kepatuhan (GDPR, UU PDP, PCI, dll.) | tidak ada |
 
 ## 7. Standar selesai (ringkas)
 
 - Build, lint, type-check, dan tes yang relevan lulus. Jika tidak bisa dijalankan, katakan.
 - Perubahan perilaku disertai tes; setiap perbaikan keamanan disertai tes regresi.
 - UI: keyboard-operable, kontras AA, semua state (kosong/memuat/galat), responsif, mode gelap.
-- `docs/` dan status rencana di `plans/` sudah diperbarui.
+- `docs/` dan status rencana internal sudah diperbarui.
 - Tidak ada secret, kredensial, atau data pribadi nyata di kode, log, docs, atau commit. `.env` tidak pernah di-commit; sediakan `.env.example`. Jika menemukan secret terekspos: sebut (disamarkan), sarankan rotasi, jangan ditulis ulang.
 - Kalau ada perubahan kode: validasi sudah dijalankan, efek samping dicek, dan diff bersih.
 
