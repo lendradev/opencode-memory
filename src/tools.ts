@@ -1,9 +1,9 @@
 /**
  * The tools the agent uses to write and read its own memory.
  *
- * Three tools, and no more: write, recall, forget. The agent controls what
- * enters the memory, and the plugin puts the useful part of it into the
- * prompt on its own.
+ * Six tools: write, recall, forget, feedback, and a bulk version of each of
+ * the three that change something. The agent controls what enters the memory,
+ * and the plugin puts the useful part of it into the prompt on its own.
  */
 import type { Service, WriteInput } from "./service"
 import type { FeedbackOutcome, Tier } from "./store"
@@ -51,24 +51,102 @@ export function writeTool(service: Service) {
     options: { codemode: false },
     execute: async (input: unknown, context: { readonly sessionID: string }) => {
       const args = (input ?? {}) as Record<string, unknown>
-      const title = String(args.title ?? "").trim()
-      const body = String(args.body ?? "").trim()
-      if (!title) return { content: "memory_write needs a title." }
-      const request: WriteInput = {
-        title,
-        body,
-        tier: readTier(args.tier),
-        kind: String(args.kind ?? "note"),
-        tags: readTags(args.tags),
-        scope: args.scope === "global" ? "global" : "project",
-        session_id: context.sessionID,
-      }
-      if (args.ttl_hours !== undefined) request.ttl_hours = Number(args.ttl_hours)
+      const request = readWriteInput(args, context.sessionID)
+      if (!request) return { content: "memory_write needs a title." }
       const result = service.write(request)
       if (result.duplicate) {
         return { content: `Already remembered as ${result.duplicate_of}. Nothing was written twice.` }
       }
       return { content: `Stored as ${result.id} in the ${request.tier} tier.` }
+    },
+  }
+}
+
+/**
+ * Reads a write request out of an untrusted argument.
+ *
+ * The single write and the bulk write share this, so a bulk item is held to
+ * the same rules as a single one.
+ */
+function readWriteInput(args: Record<string, unknown>, sessionID: string): WriteInput | undefined {
+  const title = String(args.title ?? "").trim()
+  const body = String(args.body ?? "").trim()
+  if (!title) return undefined
+  const request: WriteInput = {
+    title,
+    body,
+    tier: readTier(args.tier),
+    kind: String(args.kind ?? "note"),
+    tags: readTags(args.tags),
+    scope: args.scope === "global" ? "global" : "project",
+    session_id: sessionID,
+  }
+  if (args.ttl_hours !== undefined) request.ttl_hours = Number(args.ttl_hours)
+  return request
+}
+
+/**
+ * The tool that stores several memories in one call.
+ *
+ * An agent that found five facts calls this once instead of five times: the
+ * batch lands in one transaction, so it costs one write, not five.
+ */
+export function writeBulkTool(service: Service) {
+  return {
+    name: "memory_write_bulk",
+    description:
+      "Store several memories at once. Use this instead of calling memory_write repeatedly when you have more than one thing worth remembering - the whole batch lands in one transaction, so it costs one write instead of one per memory. Each item takes the same fields as memory_write. An item that says the same thing as an existing memory is not written twice; the result names the id it was already stored under.",
+    input: {
+      type: "object",
+      properties: {
+        items: {
+          type: "array",
+          description: "The memories to store.",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string", description: "One line naming what this memory is about." },
+              body: { type: "string", description: "The memory itself: the fact, the finding, the note." },
+              tier: { type: "string", enum: ["short", "long"], description: "How long it should live." },
+              kind: {
+                type: "string",
+                enum: ["note", "fact", "lesson", "decision", "procedure", "cache"],
+                description: "What kind of memory it is.",
+              },
+              tags: { type: "array", items: { type: "string" }, description: "Words the next search would use." },
+              ttl_hours: { type: "number", description: "How long it lives, in hours. Overrides the tier default." },
+              scope: {
+                type: "string",
+                enum: ["project", "global"],
+                description: "'global' only works with tier 'long': the memory is then served to every project.",
+              },
+            },
+            required: ["title", "body"],
+          },
+        },
+      },
+      required: ["items"],
+    },
+    options: { codemode: false },
+    execute: async (input: unknown, context: { readonly sessionID: string }) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      const items = Array.isArray(args.items) ? args.items : []
+      if (items.length === 0) return { content: "memory_write_bulk needs at least one item." }
+      const requests: WriteInput[] = []
+      for (const entry of items) {
+        const request = readWriteInput((entry ?? {}) as Record<string, unknown>, context.sessionID)
+        if (request) requests.push(request)
+      }
+      if (requests.length === 0) return { content: "memory_write_bulk needs items with a title." }
+      const results = service.writeMany(requests)
+      const stored = results.filter((result) => !result.duplicate)
+      const duplicates = results.filter((result) => result.duplicate)
+      const lines = [
+        `Stored ${stored.length} ${stored.length === 1 ? "memory" : "memories"} in one transaction.`,
+      ]
+      for (const result of stored) lines.push(`- ${result.id}`)
+      for (const result of duplicates) lines.push(`- ${result.id} was already remembered, not written again`)
+      return { content: lines.join("\n") }
     },
   }
 }
@@ -171,6 +249,103 @@ export function forgetTool(service: Service) {
       if (!id) return { content: "memory_forget needs an id." }
       if (!service.forget(id)) return { content: `No memory with id ${id}.` }
       return { content: `Removed ${id}.` }
+    },
+  }
+}
+
+/**
+ * The tool that removes several memories in one call.
+ *
+ * An agent that cleaned up five wrong memories calls this once instead of
+ * five times.
+ */
+export function forgetBulkTool(service: Service) {
+  return {
+    name: "memory_forget_bulk",
+    description:
+      "Remove several memories at once. Use this instead of calling memory_forget repeatedly - the whole batch is removed in one transaction. Give the ids the memory_write or memory_recall returned. The result says how many were there and which ids were not found.",
+    input: {
+      type: "object",
+      properties: {
+        ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "The ids of the memories to remove.",
+        },
+      },
+      required: ["ids"],
+    },
+    options: { codemode: false },
+    execute: async (input: unknown) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      const ids = readTags(args.ids)
+      if (ids.length === 0) return { content: "memory_forget_bulk needs at least one id." }
+      const removed = service.forgetMany(ids)
+      const missing = ids.length - removed
+      const lines = [`Removed ${removed} ${removed === 1 ? "memory" : "memories"} in one transaction.`]
+      if (missing > 0) lines.push(`${missing} ${missing === 1 ? "id was" : "ids were"} not found.`)
+      return { content: lines.join("\n") }
+    },
+  }
+}
+
+/**
+ * The tool that reports the outcome of several memories in one call.
+ *
+ * An agent that used four memories and wants to close the loop on all of
+ * them calls this once instead of four times.
+ */
+export function feedbackBulkTool(service: Service) {
+  return {
+    name: "memory_feedback_bulk",
+    description:
+      "Report how several memories turned out. Use this instead of calling memory_feedback repeatedly - the whole batch is recorded in one transaction. Each entry takes the same fields as memory_feedback: 'useful' when it was right, 'dead_end' when it led nowhere, and 'corrected' when it was wrong. An id that does not exist is reported back without stopping the rest.",
+    input: {
+      type: "object",
+      properties: {
+        items: {
+          type: "array",
+          description: "The outcomes to record.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "The id of the memory the feedback is about." },
+              outcome: {
+                type: "string",
+                enum: ["useful", "dead_end", "corrected"],
+                description: "How the memory turned out.",
+              },
+              correction: { type: "string", description: "What the right answer was, when the outcome is 'corrected'." },
+            },
+            required: ["id", "outcome"],
+          },
+        },
+      },
+      required: ["items"],
+    },
+    options: { codemode: false },
+    execute: async (input: unknown) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      const items = Array.isArray(args.items) ? args.items : []
+      if (items.length === 0) return { content: "memory_feedback_bulk needs at least one item." }
+      const entries: { id: string; outcome: FeedbackOutcome }[] = []
+      for (const entry of items) {
+        const args2 = (entry ?? {}) as Record<string, unknown>
+        const id = String(args2.id ?? "").trim()
+        const outcome = readOutcome(args2.outcome)
+        if (id && outcome) entries.push({ id, outcome })
+      }
+      if (entries.length === 0) {
+        return { content: "memory_feedback_bulk needs items with an id and an outcome." }
+      }
+      const results = service.feedbackMany(entries)
+      const ok = results.filter((result) => result.ok)
+      const lines = [`Recorded ${ok.length} ${ok.length === 1 ? "outcome" : "outcomes"} in one transaction.`]
+      for (const result of results) {
+        if (result.ok) lines.push(`- ${result.id}: ${result.feedback}`)
+        else lines.push(`- ${result.id}: no memory with that id`)
+      }
+      return { content: lines.join("\n") }
     },
   }
 }

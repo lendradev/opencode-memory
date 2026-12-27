@@ -49,6 +49,19 @@ Query selalu: `WHERE project_id = <project ini> OR project_id = 'global'`.
 
 ## 4. Tool
 
+Ada tool tunggal dan tool bulk. Tool tunggal untuk satu memori, tool bulk
+untuk banyak memori sekaligus — batch masuk satu transaksi.
+
+| Tool | Untuk |
+|---|---|
+| `memory_write` | menyimpan satu memori |
+| `memory_write_bulk` | menyimpan banyak memori sekaligus |
+| `memory_recall` | mencari memori |
+| `memory_feedback` | melaporkan hasil satu memori |
+| `memory_feedback_bulk` | melaporkan hasil banyak memori |
+| `memory_forget` | menghapus satu memori |
+| `memory_forget_bulk` | menghapus banyak memori sekaligus |
+
 ### `memory_write`
 
 Menyimpan satu memori.
@@ -155,6 +168,81 @@ Mengembalikan `Removed <id>.` atau `No memory with id <id>.`
 Memori yang salah lebih buruk daripada tidak ada memori. Kalau sebuah temuan
 ternyata keliru, hapus — jangan dibiarkan.
 
+### Tool bulk
+
+Tiga tool bulk: satu untuk menulis banyak memori sekaligus, satu untuk
+menghapus banyak, satu untuk melaporkan hasil banyak memori. Alasan_existsnya:
+agent yang menemukan lima fakta memanggil tool ini **satu kali**, bukan lima
+kali — seluruh batch masuk dalam **satu transaksi**, jadi biayanya satu
+tulis, bukan satu per memori.
+
+#### `memory_write_bulk`
+
+```json
+{
+  "items": [
+    { "title": "OSV scan: modernc.org/sqlite", "body": "v1.62.0, no advisory", "tier": "long", "kind": "cache", "scope": "global" },
+    { "title": "layout project", "body": "parser lives in internal/parser", "tier": "long", "kind": "fact" }
+  ]
+}
+```
+
+| Field | Wajib | Arti |
+|---|---|---|
+| `items` | ya | Array item; tiap item punya field yang sama dengan `memory_write` |
+
+Hasilnya:
+
+```
+Stored 2 memories in one transaction.
+- 8f3a...
+- 91c2...
+- 4d7b... was already remembered, not written again
+```
+
+Item yang sudah ada tidak ditulis dua kali — dan deteksi duplikat juga
+berjalan di dalam satu batch, jadi dua item yang sama-sama dalam batch itu
+tidak dua-dua masuk.
+
+#### `memory_forget_bulk`
+
+```json
+{ "ids": ["8f3a...", "91c2...", "no-such-id"] }
+```
+
+Hasilnya:
+
+```
+Removed 2 memories in one transaction.
+1 id was not found.
+```
+
+Id yang tidak ada tidak menghentikan sisa batch.
+
+#### `memory_feedback_bulk`
+
+```json
+{
+  "items": [
+    { "id": "8f3a...", "outcome": "useful" },
+    { "id": "91c2...", "outcome": "corrected", "correction": "the parser lives in internal/parser" }
+  ]
+}
+```
+
+Hasilnya:
+
+```
+Recorded 2 outcomes in one transaction.
+- 8f3a...: 1
+- 91c2...: -3
+```
+
+Id yang tidak ada dilaporkan balik (`no memory with that id`) tanpa
+menghentikan sisa batch. Efek tiap outcome sama dengan `memory_feedback`
+tunggal: `useful` +1.0, `dead_end` -1.0, `corrected` -3.0 dan TTL item jadi
+7 hari.
+
 ## 5. Yang disuntik ke prompt
 
 Tiap request ke model, plugin menambah satu bagian `## Memory` ke system
@@ -201,6 +289,9 @@ Aturan praktis untuk agent:
    nowhere (`dead_end`), atau salah (`corrected`). Memory yang salah lebih
    buruk daripada tidak ada memori — laporkan, jangan dibiarkan.
 5. **Forget** kalau memori sudah tidak berlaku sama sekali.
+6. **Bulk** kalau lebih dari satu memori berubah: `memory_write_bulk`,
+   `memory_forget_bulk`, `memory_feedback_bulk`. Satu panggilan, satu
+   transaksi — lebih murah daripada tool tunggal yang dipanggil berulang.
 
 ## 8. Integrasi ke skill pack atau agent lain
 
@@ -241,6 +332,21 @@ const tools = [
       correction: "string",
     },
     // -> "Recorded corrected on <id>. Its net feedback is now -3. Correction noted: ..."
+  },
+  {
+    name: "memory_write_bulk",
+    input: { items: "Array<{ title, body, tier, kind, tags, ttl_hours, scope }>" },
+    // -> "Stored 2 memories in one transaction.\n- <uuid>\n- <uuid>"
+  },
+  {
+    name: "memory_forget_bulk",
+    input: { ids: "string[]" },
+    // -> "Removed 2 memories in one transaction."
+  },
+  {
+    name: "memory_feedback_bulk",
+    input: { items: "Array<{ id, outcome, correction }>" },
+    // -> "Recorded 2 outcomes in one transaction.\n- <id>: 1"
   },
 ]
 ```

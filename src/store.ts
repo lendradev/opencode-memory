@@ -462,3 +462,20 @@ export function remove(store: Store, id: string): boolean {
   const result = store.db.query("DELETE FROM items WHERE id = ?").run(id)
   return Number(result.changes) > 0
 }
+
+/**
+ * Removes several items in one transaction.
+ *
+ * The ids that were not there are simply not deleted, so the caller learns
+ * which ones went by comparing the count. The ids are bound as parameters,
+ * never interpolated.
+ */
+export function removeMany(store: Store, ids: readonly string[]): number {
+  if (ids.length === 0) return 0
+  const del = store.db.query("DELETE FROM items WHERE id = ?")
+  let removed = 0
+  store.db.transaction(() => {
+    for (const id of ids) removed += Number(del.run(id).changes)
+  })()
+  return removed
+}

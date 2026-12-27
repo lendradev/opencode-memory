@@ -17,6 +17,7 @@ import {
   overlap,
   recordFeedback,
   remove,
+  removeMany,
   search,
   tokenize,
   touch,
@@ -58,6 +59,21 @@ interface Queued {
   tokens: Set<string>
 }
 
+/** An item as it comes out of a bulk write. */
+export interface BulkFeedbackEntry {
+  id: string
+  outcome: FeedbackOutcome
+}
+
+/** The outcome of one item of a bulk feedback. */
+export interface BulkFeedbackResult {
+  id: string
+  /** False when no memory has that id. */
+  ok: boolean
+  feedback?: number
+  expires_at?: number
+}
+
 /** How often the queue is flushed, in milliseconds. */
 const FLUSH_INTERVAL_MS = 2000
 /** How many queued writes force a flush. */
@@ -73,12 +89,18 @@ export interface Service {
   readonly store: Store
   readonly project_id: string
   write(input: WriteInput): WriteResult
+  /** Writes several memories at once, in one transaction. */
+  writeMany(inputs: readonly WriteInput[]): WriteResult[]
   recall(query: string, options: { tier?: Tier; limit?: number }): Hit[]
   /** The most recent memories, newest first. This is how an agent finds an id. */
   recent(options: { tier?: Tier; limit?: number }): Item[]
   forget(id: string): boolean
+  /** Removes several memories at once, in one transaction. */
+  forgetMany(ids: readonly string[]): number
   /** The outcome of a memory that was used: useful, dead end, or corrected. */
   feedback(id: string, outcome: FeedbackOutcome): { feedback: number; expires_at: number } | undefined
+  /** Reports the outcome of several memories at once, in one transaction. */
+  feedbackMany(entries: readonly BulkFeedbackEntry[]): BulkFeedbackResult[]
   /** The digest of the memories worth injecting into a prompt. */
   digest(query: string, limit: number): string
   stats(): { short: number; long: number; expired: number; queued: number }
@@ -176,6 +198,23 @@ export function createService(project_id: string, path: string): Service {
     return { id: item.id, duplicate: false }
   }
 
+  /**
+   * Writes several memories at once.
+   *
+   * The batch goes into the same queue as a single write, so it costs one
+   * transaction instead of one per item. The duplicate check runs against the
+   * queue as well, so two items of the same batch that say the same thing
+   * do not both land.
+   */
+  const writeMany = (inputs: readonly WriteInput[]): WriteResult[] => {
+    const results: WriteResult[] = []
+    for (const input of inputs) results.push(write(input))
+    // The batch is flushed right away: the agent asked for these to be
+    // stored, so waiting out the flush window would leave them unreadable.
+    flush()
+    return results
+  }
+
   const recall = (query: string, options: { tier?: Tier; limit?: number } = {}): Hit[] => {
     // A queued write is not in the file yet, so a recall right after a write
     // would miss it. The queue is flushed first: the agent's own memory has
@@ -224,10 +263,47 @@ export function createService(project_id: string, path: string): Service {
     return removed
   }
 
+  /**
+   * Removes several memories at once, in one transaction.
+   *
+   * The count of the memories that were there is returned, so the caller can
+   * tell the agent that some ids were unknown.
+   */
+  const forgetMany = (ids: readonly string[]): number => {
+    const removed = removeMany(store, ids)
+    if (removed > 0) digestCache = undefined
+    return removed
+  }
+
   const feedback = (id: string, outcome: FeedbackOutcome): { feedback: number; expires_at: number } | undefined => {
     const result = recordFeedback(store, id, outcome, Math.floor(Date.now() / 1000))
     if (result) digestCache = undefined
     return result
+  }
+
+  /**
+   * Reports the outcome of several memories at once.
+   *
+   * Each outcome is its own row, so one unknown id does not hold up the
+   * rest: the entry for it comes back with ok false.
+   */
+  const feedbackMany = (entries: readonly BulkFeedbackEntry[]): BulkFeedbackResult[] => {
+    const now = Math.floor(Date.now() / 1000)
+    const results: BulkFeedbackResult[] = []
+    // One transaction for the whole batch: the outcomes land together, so a
+    // failure in the middle does not leave half of them applied.
+    store.db.transaction(() => {
+      for (const entry of entries) {
+        const result = recordFeedback(store, entry.id, entry.outcome, now)
+        if (!result) {
+          results.push({ id: entry.id, ok: false })
+          continue
+        }
+        results.push({ id: entry.id, ok: true, feedback: result.feedback, expires_at: result.expires_at })
+      }
+    })()
+    if (results.some((result) => result.ok)) digestCache = undefined
+    return results
   }
 
   const stats = () => {
@@ -240,10 +316,13 @@ export function createService(project_id: string, path: string): Service {
     store,
     project_id,
     write,
+    writeMany,
     recall,
     recent,
     forget,
+    forgetMany,
     feedback,
+    feedbackMany,
     digest,
     stats,
     flush,
