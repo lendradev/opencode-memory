@@ -202,7 +202,7 @@ seiring waktu: memori yang salah didemoti, bukan dibiarkan menduduki ranking.
 |---|---|---|
 | `id` | ya | Id memori yang diberiumasukan |
 | `outcome` | ya | `useful`, `dead_end`, atau `corrected` |
-| `correction` | tidak | Jawaban yang benar, saat outcome `corrected` |
+| `correction` | tidak | Jawaban yang benar, saat outcome `corrected`. Dicatat di balasan tool, **tidak** disimpan di store — tulis jawaban yang benar sebagai memori baru. |
 
 | Outcome | Efek |
 |---|---|
@@ -214,6 +214,10 @@ Bobot koreksi menua: semakin lama sejak dikoreksi, semakin kecil pengaruhnya,
 karena dunia bisa sudah berubah dan memorinya bisa jadi benar lagi. TTL 7 hari
 memastikan memori yang dikoreksi tidak langsung kedaluwarsa — tapi juga tidak
 bertahan tahun di posisi lamanya.
+
+**Field `correction` tidak disimpan.** Store menyimpan demotasi dan TTL
+pendek, bukan teks koreksinya. Kalau jawaban yang benar itu penting, tulis
+sebagai memori baru (`kind: "fact"`) — itu yang dibaca sesi berikutnya.
 
 ### `memory_forget`
 

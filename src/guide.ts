@@ -127,8 +127,9 @@ after a change, but it must not keep its old place in the ranking while
 that is unproven.
 
 When you report "corrected", give the correction field: what the right
-answer was. That text is the record of what the memory got wrong, and the
-next session reads it.
+answer was. The store keeps the demotion and the shortened life, but not the
+text of the correction - so the correction belongs in the memory itself,
+written as a new "fact" that replaces the wrong one.
 
 If you use several memories in one piece of work, use memory_feedback_bulk:
 one call, one transaction.`,
