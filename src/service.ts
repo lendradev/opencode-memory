@@ -29,7 +29,7 @@ import {
   type Item,
   type Tier,
 } from "./store"
-import { ALWAYS_TAG, BUILTIN_HABITS, isLightTask, pickHabits, type Habit } from "./habits"
+import { ALWAYS_TAG, BUILTIN_HABITS, HABIT_COUNT_LIMIT, isLightTask, pickHabits, type Habit } from "./habits"
 
 export interface WriteInput {
   title: string
@@ -381,23 +381,26 @@ export function createService(project_id: string, path: string): Service {
   const habits = (query: string, limit?: number): Habit[] => {
     flush()
     const now = Math.floor(Date.now() / 1000)
-    const max = limit ?? 3
+    const max = limit ?? HABIT_COUNT_LIMIT
     const text = query.toLowerCase()
     const empty = query.trim().length === 0
     const light = isLightTask(query)
-    const picked: Habit[] = []
-    // The written habits do not take every slot. A project with three
-    // written habits would otherwise have no room for the built-in ones,
-    // and the built-in ones are the ones every task needs.
+    // The written habits come in two kinds. One tagged "always" holds in
+    // every task - a rule the project set for itself - and it comes first.
+    // The others hold for the tasks that name them, and they come after.
+    const always: Habit[] = []
+    const conditional: Habit[] = []
     for (const memory of listHabitMemories(store, { project_id, now })) {
-      if (picked.length >= Math.ceil(max / 2)) break
       const tags = memory.keywords.map((keyword) => keyword.toLowerCase())
-      const applies =
-        empty ||
-        tags.includes(ALWAYS_TAG) ||
-        (tags.length > 0 ? tags.some((keyword) => text.includes(keyword)) : light)
-      if (applies) picked.push({ id: "", title: memory.title, body: memory.body })
+      const habit: Habit = { id: "", title: memory.title, body: memory.body }
+      if (tags.includes(ALWAYS_TAG)) {
+        always.push(habit)
+        continue
+      }
+      const applies = empty || (tags.length > 0 ? tags.some((keyword) => text.includes(keyword)) : light)
+      if (applies) conditional.push(habit)
     }
+    const picked = [...always, ...conditional].slice(0, max)
     if (picked.length < max) {
       // An empty query means "show me everything", so every built-in habit
       // fits - not only the ones a light task would get.

@@ -35,6 +35,16 @@ export const HABIT_BODY_LIMIT = 240
 export const HABIT_TOTAL_LIMIT = 600
 
 /**
+ * The most habits one request may carry.
+ *
+ * There is no count for its own sake. The budget of characters is what
+ * decides how many fit, and a habit that says the same thing as another
+ * one is dropped whatever the count is. The number is only a backstop for
+ * the case of a store full of very short habits.
+ */
+export const HABIT_COUNT_LIMIT = 8
+
+/**
  * Cuts a text to a limit, on a word boundary.
  *
  * A habit that is cut mid-word reads as broken, and a broken instruction gets
@@ -135,20 +145,112 @@ export function isLightTask(query: string): boolean {
 }
 
 /**
+ * The words that carry no meaning of their own.
+ *
+ * They are the same in every habit, so they make two habits look alike when
+ * they are not. "rule number 0 about something else entirely" and "rule
+ * number 1 about something else entirely" share five words and mean two
+ * different things.
+ */
+/**
+ * The words that carry no meaning of their own.
+ *
+ * They are grammatical glue, and they are in every habit, so they make two
+ * different habits look alike when they are not. A word that carries
+ * meaning is not here: "never" is what a habit says, and dropping it would
+ * make "never commit the lock file" look like "commit the lock file".
+ */
+const FILLER_WORDS = new Set([
+  "and",
+  "the",
+  "for",
+  "with",
+  "that",
+  "this",
+  "from",
+  "into",
+  "when",
+  "then",
+  "than",
+  "not",
+  "but",
+  "you",
+  "your",
+  "its",
+  "are",
+  "was",
+  "were",
+  "has",
+  "have",
+  "had",
+  "been",
+  "being",
+  "does",
+  "did",
+  "can",
+  "could",
+  "should",
+  "would",
+  "will",
+  "may",
+  "might",
+  "must",
+  "shall",
+  "before",
+  "after",
+  "without",
+  "instead",
+])
+
+/**
+ * The meaningful words of a habit.
+ *
+ * The filler words are dropped, because they are in every habit and would
+ * make two different habits look like the same one.
+ */
+function meaningfulTokens(text: string): Set<string> {
+  const tokens = new Set<string>()
+  for (const raw of text.toLowerCase().split(/[^a-z0-9]+/)) {
+    if (raw.length < 3) continue
+    if (FILLER_WORDS.has(raw)) continue
+    tokens.add(raw)
+  }
+  return tokens
+}
+
+/**
  * The habit lines as they go into the prompt.
  *
  * The built-in habits and the written ones are the same shape here: one line
  * each, title and instruction.
+ *
+ * A habit that says the same thing as one that is already there is left
+ * out. Two habits that mean the same thing cost twice and teach once.
  */
 export function formatHabits(habits: readonly { title: string; body: string }[]): string {
   if (habits.length === 0) return ""
   const lines: string[] = []
+  const seen: Set<string>[] = []
   let used = 0
   for (const habit of habits) {
     const body = cut(habit.body, HABIT_BODY_LIMIT).replace(/\s+/g, " ").trim()
+    if (body.length === 0) continue
+    const tokens = meaningfulTokens(body)
+    if (tokens.size === 0) continue
+    // Two habits that share most of their meaningful words are the same
+    // habit said twice.
+    const duplicate = seen.some((other) => {
+      let shared = 0
+      for (const token of tokens) if (other.has(token)) shared++
+      const union = tokens.size + other.size - shared
+      return union > 0 && shared / union >= 0.7
+    })
+    if (duplicate) continue
     const line = `- ${habit.title}: ${body}`
     if (used + line.length > HABIT_TOTAL_LIMIT) break
+    if (lines.length >= HABIT_COUNT_LIMIT) break
     lines.push(line)
+    seen.push(tokens)
     used += line.length
   }
   return lines.join("\n")

@@ -58,6 +58,48 @@ describe("the habits", () => {
     expect(text.length).toBeLessThanOrEqual(HABIT_TOTAL_LIMIT)
   })
 
+  test("the same habit twice is only shown once", () => {
+    const text = formatHabits([
+      { title: "one", body: "never edit a file a reviewer is reading" },
+      { title: "two", body: "never edit a file a reviewer is reading" },
+    ])
+    expect(text.split("\n").length).toBe(1)
+  })
+
+  test("two habits that say the same thing are not shown twice", () => {
+    const text = formatHabits([
+      { title: "one", body: "never edit a file a running reviewer is reading" },
+      { title: "two", body: "never edit a file a running reviewer reads" },
+    ])
+    expect(text.split("\n").length).toBe(1)
+  })
+
+  test("habits that say different things are both shown", () => {
+    const text = formatHabits([
+      { title: "one", body: "never edit a file a reviewer is reading" },
+      { title: "two", body: "work on a branch and commit with a semantic message" },
+    ])
+    expect(text.split("\n").length).toBe(2)
+  })
+
+  test("as many habits as the budget allows", () => {
+    // The count is not the rule - the budget is. Eight habits that say
+    // different things all fit.
+    const bodies = [
+      "never commit the generated lockfile",
+      "run the test suite before the commit",
+      "write the failing test first, then the fix",
+      "the parser lives in internal/parser, not in src",
+      "the build goes on the remote machine, not on the host",
+      "read the whole file before you change one line of it",
+      "one fact per memory, never a status document",
+      "the deployment waits for the human to say so",
+    ]
+    const habits = bodies.map((body, index) => ({ title: `habit ${index}`, body }))
+    const text = formatHabits(habits)
+    expect(text.split("\n").length).toBe(8)
+  })
+
   test("a body longer than the limit is cut on a word boundary", () => {
     const text = cut("one two three four five six seven eight nine ten", 20)
     expect(text.length).toBeLessThanOrEqual(21)
@@ -120,6 +162,44 @@ describe("the habit memories", () => {
     ])
     const picked = service.habits("implement the parser").map((habit) => habit.body).join(" ")
     expect(picked).toContain("lock file")
+    service.close()
+  })
+
+  test("an always habit comes before the built-in ones", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      {
+        title: "Never commit the lock file",
+        body: "The lock file is generated.",
+        tier: "long",
+        kind: "habit",
+        tags: ["always"],
+        scope: "project",
+        session_id: "s1",
+      },
+    ])
+    const picked = service.habits("implement the parser")
+    expect(picked[0].title).toBe("Never commit the lock file")
+    service.close()
+  })
+
+  test("an always habit does not push out every built-in one", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      {
+        title: "Never commit the lock file",
+        body: "The lock file is generated.",
+        tier: "long",
+        kind: "habit",
+        tags: ["always"],
+        scope: "project",
+        session_id: "s1",
+      },
+    ])
+    const picked = service.habits("fix the bug in the parser").map((habit) => habit.title)
+    expect(picked).toContain("Verify before done")
     service.close()
   })
 
