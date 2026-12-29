@@ -35,7 +35,7 @@ export function habitTool(service: Service) {
   return {
     name: "memory_habit",
     description:
-      "List the habits that ride along with a task: short standing instructions about how to work, such as the memory loop, the git workflow, or the way this project always wants to be worked in. They are injected automatically, so call this when you want to see them, or to add one of your own by writing a memory of kind 'habit'.",
+      "List the habits that ride along with a task: short standing instructions about how to work, such as the git workflow, the verify-before-done rule, or the way this project always wants to be worked in. They are injected automatically, so call this when you want to see them, or to add one of your own by writing a memory of kind 'habit'.",
     input: {
       type: "object",
       properties: {

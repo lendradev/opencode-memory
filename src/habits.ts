@@ -48,6 +48,15 @@ export function cut(text: string, limit: number): string {
   return `${(space > limit * 0.5 ? cut.slice(0, space) : cut).trimEnd()}…`
 }
 
+/**
+ * The tag that makes a written habit apply to every task.
+ *
+ * A written habit applies when the task names one of its tags. This tag is
+ * the exception: it applies always, which is what a project wants for a
+ * rule that holds in every task - "never commit the lock file", say.
+ */
+export const ALWAYS_TAG = "always"
+
 /** One habit. */
 export interface Habit {
   /** The name the agent sees. */
@@ -56,8 +65,6 @@ export interface Habit {
   title: string
   /** The instruction itself. One or two lines, never a paragraph. */
   body: string
-  /** Always shown, whatever the task is. */
-  always?: boolean
   /** Shown when the task is light: short, no file changes, no expensive work. */
   light?: boolean
   /** Shown when the task names one of these words. */
@@ -72,21 +79,15 @@ export interface Habit {
  */
 export const BUILTIN_HABITS: readonly Habit[] = [
   {
-    id: "memory-loop",
-    title: "Memory loop",
-    body: "Recall before work that was done before and cost something. Write only what was expensive to learn. Close the loop with feedback.",
-    always: true,
-  },
-  {
     id: "light-task",
     title: "Light task",
-    body: "Light task: answer and stop. Nothing here is worth a memory - no write, no feedback, no cleanup.",
+    body: "Answer and stop. Nothing here is worth a memory - no write, no feedback, no cleanup.",
     light: true,
   },
   {
     id: "git-workflow",
     title: "Git workflow",
-    body: "Git: work on a branch, commit with a semantic message, and never push without being asked.",
+    body: "Work on a branch, commit with a semantic message, and never push without being asked.",
     keywords: ["git", "commit", "branch", "merge", "push", "pull request"],
   },
   {
@@ -101,7 +102,7 @@ export const BUILTIN_HABITS: readonly Habit[] = [
  * The habits that apply to a task.
  *
  * A habit with keywords applies when the task names one of them, a light
- * habit applies to a light task, and an always habit applies to everything.
+ * habit applies to a light task.
  */
 export function pickHabits(query: string, options: { light?: boolean; limit?: number } = {}): Habit[] {
   const limit = options.limit ?? 3
@@ -109,7 +110,6 @@ export function pickHabits(query: string, options: { light?: boolean; limit?: nu
   const picked: Habit[] = []
   for (const habit of BUILTIN_HABITS) {
     const matches =
-      habit.always === true ||
       (habit.light === true && options.light === true) ||
       (habit.keywords ?? []).some((keyword) => text.includes(keyword))
     if (matches) picked.push(habit)
@@ -132,13 +132,6 @@ export function isLightTask(query: string): boolean {
     return false
   }
   return text.split(/\s+/).length <= 14
-}
-
-/**
- * Every built-in habit, in the order they are shown.
- */
-export function allHabits(): readonly Habit[] {
-  return BUILTIN_HABITS
 }
 
 /**

@@ -195,6 +195,9 @@ function likeEscape(term: string): string {
  * 2.1 MB database, because every three characters of every body were
  * indexed twice. The scan reads the same rows the duplicate check already
  * reads, and it is faster than the index at the size this store reaches.
+ *
+ * The scan is ordered by the time the memory was last touched, so the cap
+ * keeps the newest of the matches and not an arbitrary row.
  */
 export function search(
   store: Store,
@@ -279,6 +282,7 @@ function substringHits(
           AND tier IN (${tierFilter})
           ${expiryClause}
           AND (${longTerms.map(() => "(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')").join(" OR ")})
+        ORDER BY updated_at DESC
         LIMIT 200`,
     )
     .all(
@@ -502,6 +506,76 @@ export function listRecent(
   return rows.map((row) => toHit(row, options.now).item)
 }
 
+/**
+ * The memories of one project that a new session should pick up.
+ *
+ * A new session starts blind: it knows the project, and nothing else. What
+ * it needs is the open work - the notes and the plans of the last session -
+ * and the facts that were learned recently, because those are the ones the
+ * previous session would have had in front of it.
+ *
+ * The open work comes first. A note about what is in progress is worth more
+ * to a fresh session than a fact about an API it will look up again.
+ *
+ * A memory the agent reported as wrong is left out. The resume block is
+ * read as the truth about the project, and a corrected memory in it would
+ * be the exact failure the feedback loop exists to prevent.
+ */
+export function listForResume(
+  store: Store,
+  options: {
+    readonly project_id: string
+    readonly limit: number
+    readonly now: number
+    /** The ids to leave out: the memories that were served already. */
+    readonly exclude?: ReadonlySet<string>
+  },
+): Item[] {
+  const max = options.limit
+  const skipped = options.exclude?.size ?? 0
+  // The rows are read tier by tier, and the excluded ones are inside those
+  // rows, so each tier has to be read with room for them: reading exactly
+  // "max" rows and dropping the excluded ones afterwards would leave the
+  // block short.
+  const notes = scopedRows(store, options, "short", OPEN_WORK_LIMIT + skipped)
+  const notesLeft = notes.filter((item) => !options.exclude?.has(item.id)).slice(0, OPEN_WORK_LIMIT)
+  const facts = scopedRows(store, options, "long", Math.max(0, max - notesLeft.length) + skipped)
+  const factsLeft = facts.filter((item) => !options.exclude?.has(item.id))
+  return [...notesLeft, ...factsLeft].slice(0, max)
+}
+
+/** How many open notes the resume block holds. */
+const OPEN_WORK_LIMIT = 3
+
+/**
+ * The rows of one tier, newest first.
+ *
+ * The scope, the expiry and the corrections are the same for both tiers:
+ * a memory the agent reported as wrong is not project truth, whatever tier
+ * it is filed under.
+ */
+function scopedRows(
+  store: Store,
+  options: { readonly project_id: string; readonly now: number },
+  tier: Tier,
+  limit: number,
+): Item[] {
+  if (limit <= 0) return []
+  const rows = store.db
+    .query(
+      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at
+         FROM items
+        WHERE (project_id = ? OR project_id = 'global')
+          AND expires_at > ?
+          AND corrected_at = 0
+          AND kind != 'habit'
+          AND tier = ?
+        ORDER BY updated_at DESC
+        LIMIT ?`,
+    )
+    .all(options.project_id, options.now, tier, limit) as Array<Record<string, unknown>>
+  return rows.map((row) => toHit(row, options.now).item)
+}
 /**
  * The net feedback on an item.
  *

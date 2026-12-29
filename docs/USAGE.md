@@ -29,6 +29,7 @@ flowchart TD
         HOOK["context hook<br/>(every request)"]
         HAB["Habits<br/>max 3 lines, 600 chars"]
         MEM["Memory digest<br/>max 6 memories"]
+        RES["Where this project stands<br/>first request of a session,<br/>and after a compaction"]
         TOOLS["Agent tools"]
     end
 
@@ -40,8 +41,10 @@ flowchart TD
     U --> HOOK
     HOOK --> HAB
     HOOK --> MEM
+    HOOK --> RES
     HAB --> SYSP[System prompt]
     MEM --> SYSP[System prompt]
+    RES --> SYSP
     SYSP --> Agent[Model]
     Agent --> TOOLS
     TOOLS -->|write / forget / feedback| ITEMS
@@ -53,6 +56,11 @@ flowchart TD
     classDef store fill:#eef,stroke:#557
     class ITEMS,FTS store
 ```
+
+The habits and the memory instruction go into every request. The resume
+block goes into the first request of a session, and into the first request
+after a compaction - a compaction takes the history away, and the agent is
+blind again.
 
 The read path and the write path:
 
@@ -187,13 +195,16 @@ apply to, before the memory block. The built-in ones:
 
 | Habit | When | Content |
 |---|---|---|
-| Memory loop | always | Recall before work that was done before and cost something. Write only what was expensive to learn. Close the loop with feedback. |
 | Light task | the task is light | A light task is answered and stopped. Nothing there is worth a memory - no write, no feedback, no cleanup. |
 | Git workflow | the task mentions git | Branch, semantic commit message, never push without being asked. |
 | Verify before done | the task mentions fix/bug/test/build | Do not report done without a tool result from after the last edit. |
 
+The memory loop is not a habit: it is carried by the instruction in the memory
+block, so it is not paid for twice.
+
 At most three habits ride along, 600 characters in total. Past that, the
-least fitting habit is dropped.
+least fitting habit is dropped. A written habit takes at most half of the
+slots, so the built-in ones are never crowded out.
 
 Writing a habit of your own: a memory of kind `habit`. The title is the
 name of the habit, the body is the instruction, the tags are the words that
@@ -212,6 +223,21 @@ make it apply.
 The body of a habit is cut to 240 characters. An instruction that needs a
 paragraph is not a habit - it is a document, and a document is paid for on
 every request.
+
+The reserved tag `always` makes a habit apply to every task, whatever it
+says:
+
+```json
+{
+  "title": "Never commit the lock file",
+  "body": "The lock file is generated.",
+  "tier": "long",
+  "kind": "habit",
+  "tags": ["always"]
+}
+```
+
+A written habit with no tags applies to light tasks only.
 
 ### `memory_write`
 
@@ -407,8 +433,7 @@ Every request to the model gets two blocks in the system prompt.
 ```
 ## Habits
 
-- Memory loop: Recall before work that was done before and cost something. Write only what was expensive to learn. Close the loop with feedback.
-- Git workflow: Git: work on a branch, commit with a semantic message, and never push without being asked.
+- Git workflow: Work on a branch, commit with a semantic message, and never push without being asked.
 ```
 
 The `## Habits` block appears only when a habit fits. At most three lines,
@@ -420,7 +445,7 @@ store is empty - an agent that never sees the store never looks in it:
 ```
 ## Memory
 
-This session has a memory store. It holds what previous sessions found out, so read it before you answer instead of working from scratch: recall what is already known, and do not guess what a memory would say. Write back what was expensive to learn, and report the outcome of every memory you used - a memory that was wrong is worse than no memory.
+You have a memory store from previous sessions. Read it before answering, write back what was expensive to learn, and report how each memory you used turned out.
 
 - [mem] OSV scan: modernc.org/sqlite: v1.62.0, no advisory reported. Do not rescan…
 - [note] plan in progress: read the schema first before touching the query
@@ -433,7 +458,48 @@ At most 6 memories are injected. The query for the injection is the **last
 user message**, so the memories that are injected are the ones relevant to
 what is being asked.
 
-## 7. The sidebar panel
+The instruction is three sentences, about 40 tokens. It is paid for on every
+request, so it says only what the agent cannot get elsewhere: that the store
+exists, and that it has to be read, written to, and rated. The tool names are
+already in the agent's tool schema, and the details are in `memory_guides`,
+so repeating them here would cost tokens on every request for nothing.
+
+## 7. Picking up where the last session stopped
+
+A new session in opencode starts blind. It knows the project it is in, and
+it knows nothing about what the last session found or left open. That is
+what the **resume** block is for, and it goes into the **first request of a
+session** only - after that the agent has the transcript and does not need
+it.
+
+```
+## Where this project stands
+
+Project: opencode-memory
+- plan in progress: the parser is half done, the tests still fail on the edge case
+- OSV scan: modernc.org/sqlite: v1.62.0, no advisory reported
+```
+
+The open work comes first: a note about what is in progress is worth more
+to a fresh session than a fact it will look up again. The project name comes
+from the folder, because the project id is a hash and a hash cannot be
+placed.
+
+The block costs about 600 tokens, once per session. It is built from the
+same store as the memory block, but it asks a different question: not "what
+matches what was just asked" but "what was left open". The memories the
+memory block already served are left out of it, and so are the memories the
+agent reported as wrong - a corrected memory is not project truth.
+
+### After a compaction
+
+A compaction replaces the history with a summary, and the agent is left
+without the context it had. The block comes back then, because the session
+is blind again. The same goes for the habits and the memory instruction:
+they are injected on every request, and a request without user text - which
+is what a compaction can leave behind - still gets them.
+
+## 8. The sidebar panel
 
 One line in the sidebar footer:
 
@@ -445,7 +511,7 @@ One line in the sidebar footer:
 last number = the size of the file. The panel is read-only: it opens the
 same file without writing, so it cannot lock the server's writes.
 
-## 8. When to recall, when to write
+## 9. When to recall, when to write
 
 Practical rules for an agent:
 
@@ -464,7 +530,7 @@ Practical rules for an agent:
    `memory_forget_bulk`, `memory_feedback_bulk`. One call, one transaction -
    cheaper than the single tool called over and over.
 
-## 9. Integration with a skill pack or another agent
+## 10. Integration with a skill pack or another agent
 
 This plugin is not MCP - there is no MCP server to run. Another agent needs
 the tool names and the shape of their inputs.
@@ -481,7 +547,7 @@ const tools = [
   {
     name: "memory_habit",
     input: { query: "string" },
-    // -> "- Memory loop: ..."
+    // -> "- Git workflow: ..."
   },
   {
     name: "memory_recall",
@@ -545,7 +611,7 @@ sqlite3 ~/.opencode/memories/memory.db \
   "SELECT tier, kind, title, body FROM items WHERE expires_at > unixepoch() AND project_id = 'global' LIMIT 10"
 ```
 
-## 10. How the file is kept
+## 11. How the file is kept
 
 | Thing | What happens |
 |---|---|
@@ -565,13 +631,13 @@ trigram index it replaced was the biggest thing in the file - 1.36 MB of a
 2.1 MB database, because every three characters of every body were indexed
 twice.
 
-## 11. Environment variables
+## 12. Environment variables
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `OPENCODE_MEMORY_PATH` | `$HOME/.opencode/memories` | Folder where the memory file lives |
 
-## 12. Deliberately not here
+## 13. Deliberately not here
 
 - Embedding / vector search. FTS5 plus a substring scan is enough, and it
   needs no external model and no extra dependency.

@@ -17,7 +17,10 @@ and counted in the sidebar.
   project when it is marked global.
 - **Self-correcting.** Feedback moves memories up and down the ranking, so a
   wrong one does not keep answering.
-- **Seven tools.** Write, recall, rate, and remove - singly or in bulk -
+- **Picks up where you left off.** A new session is told what the project
+  is and what the last one left open - and told again after a compaction,
+  because a compaction takes the history away.
+- **Nine tools.** Write, recall, rate, and remove - singly or in bulk -
   plus a guide and a habit list.
 
 ## Table of contents
@@ -80,8 +83,10 @@ flowchart TD
     U[User asks something] --> HOOK["context hook<br/>(every request)"]
     HOOK --> HAB["Habits<br/>max 3 lines"]
     HOOK --> MEM["Memory digest<br/>max 6 memories"]
+    HOOK --> RES["Where this project stands<br/>first request, and after a compaction"]
     HAB --> P[System prompt]
     MEM --> P
+    RES --> P
     P --> Agent[Model]
     Agent --> TOOLS[Agent tools]
     TOOLS -->|write / forget / feedback| ITEMS[("items<br/>SQLite")]
@@ -98,6 +103,7 @@ flowchart TD
 | `src/tools.ts` | The tools the agent calls |
 | `src/guide.ts` | The text `memory_guides` returns |
 | `src/habits.ts` | The habits that ride along with a task |
+| `src/sessions.ts` | Whether a request is the first of its session |
 | `src/tui.tsx` | The counter in the sidebar |
 
 ## Tools
@@ -122,6 +128,17 @@ a way of working. The memory is asked for, the habit shows up.
 Habits are injected into the prompt on every request they apply to - at most
 three, 600 characters in total, each one a single line. Write your own as a
 memory of kind `habit`, and its tags decide which tasks it rides along with.
+The tag `always` makes it ride along with every task.
+
+## Picking up where you left off
+
+A new session in opencode knows the project it is in and nothing about what
+the last session found or left open. The plugin closes that gap: the first
+request of a session carries a short block naming the project and the open
+work.
+
+A compaction takes the history away, and the agent is blind again - so the
+block comes back then, along with the habits and the memory instruction.
 
 ## Configuration
 
@@ -133,7 +150,7 @@ memory of kind `habit`, and its tags decide which tasks it rides along with.
 
 ```bash
 bun install
-bun test          # 73 tests
+bun test          # 95 tests
 bun run typecheck # tsc --noEmit
 ```
 

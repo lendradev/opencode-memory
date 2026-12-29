@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { GUIDE_TOPICS, guide } from "../src/guide"
+import { MEMORY_INSTRUCTION } from "../src/service"
 import { guideTool } from "../src/tools"
 
 describe("the guide", () => {
@@ -48,5 +49,19 @@ describe("the guide tool", () => {
     const tool = guideTool()
     const result = await tool.execute({ topic: "nonsense" })
     expect(String((result as { content: string }).content)).toBe(guide("workflow"))
+  })
+})
+
+describe("the memory instruction", () => {
+  test("it is short enough to be paid for on every request", () => {
+    // The instruction goes into the system prompt of every request, so its
+    // cost is paid over and over. Three sentences is the budget.
+    expect(MEMORY_INSTRUCTION.length).toBeLessThan(200)
+  })
+
+  test("it says the three things that matter", () => {
+    expect(MEMORY_INSTRUCTION).toContain("memory store")
+    expect(MEMORY_INSTRUCTION).toContain("before")
+    expect(MEMORY_INSTRUCTION).toContain("report")
   })
 })

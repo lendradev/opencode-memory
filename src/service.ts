@@ -14,6 +14,7 @@ import {
   findDuplicate,
   KIND_MIN_HOURS,
   listHabitMemories,
+  listForResume,
   listRecent,
   overlap,
   recordFeedback,
@@ -28,7 +29,7 @@ import {
   type Item,
   type Tier,
 } from "./store"
-import { BUILTIN_HABITS, formatHabits, isLightTask, pickHabits, type Habit } from "./habits"
+import { ALWAYS_TAG, BUILTIN_HABITS, isLightTask, pickHabits, type Habit } from "./habits"
 
 export interface WriteInput {
   title: string
@@ -105,6 +106,10 @@ export interface Service {
   feedbackMany(entries: readonly BulkFeedbackEntry[]): BulkFeedbackResult[]
   /** The digest of the memories worth injecting into a prompt. */
   digest(query: string, limit: number): string
+  /** The digest, with the hits it was built from. */
+  digestWithHits(query: string, limit: number): { text: string; hits: Hit[] }
+  /** What a new session needs to pick up where the last one stopped. */
+  resume(projectName: string, limit?: number, exclude?: readonly string[]): string
   /** The habits that ride along with a task. */
   habits(query: string, limit?: number): Habit[]
   stats(): { short: number; long: number; expired: number; queued: number }
@@ -124,7 +129,7 @@ export function createService(project_id: string, path: string): Service {
   const queue: Queued[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
   let pruneTimer: ReturnType<typeof setInterval> | undefined
-  let digestCache: { key: string; value: string; at: number } | undefined
+  let digestCache: { key: string; text: string; hits: Hit[]; at: number } | undefined
 
   // Expired memories are removed when the plugin starts and every so often
   // after it. Without this the file only ever grows: the expiry stops the
@@ -257,13 +262,58 @@ export function createService(project_id: string, path: string): Service {
   }
 
   const digest = (query: string, limit: number): string => {
+    return digestWithHits(query, limit).text
+  }
+
+  /**
+   * The digest of the memories, with the hits it was built from.
+   *
+   * The hits are needed to leave out the memories that were already served
+   * when the resume block is built. A cache holds both together, so the
+   * two never disagree.
+   */
+  const digestWithHits = (query: string, limit: number): { text: string; hits: Hit[] } => {
     const key = `${query}\u0000${limit}`
     const now = Date.now()
-    if (digestCache && digestCache.key === key && now - digestCache.at < DIGEST_TTL_MS) return digestCache.value
+    if (digestCache && digestCache.key === key && now - digestCache.at < DIGEST_TTL_MS) {
+      return { text: digestCache.text, hits: digestCache.hits }
+    }
     const hits = recall(query, { limit })
-    const value = format(hits)
-    digestCache = { key, value, at: now }
-    return value
+    const text = format(hits)
+    digestCache = { key, text, hits, at: now }
+    return { text, hits }
+  }
+
+  /**
+   * What a new session needs to pick up where the last one stopped.
+   *
+   * A new session in opencode starts blind. It knows the project it is in,
+   * and it knows nothing about what the last session found or left open.
+   * This is the text that closes that gap: the project, and the open work.
+   *
+   * The open work comes first - a note about what is in progress is worth
+   * more to a fresh session than a fact it will look up again.
+   *
+   * The memories the digest already served are left out. Both blocks go
+   * into the same request, and the same memory twice is the same token
+   * cost twice.
+   */
+  const resume = (projectName: string, limit?: number, exclude?: readonly string[]): string => {
+    flush()
+    const now = Math.floor(Date.now() / 1000)
+    const max = limit ?? 6
+    const skipped = new Set(exclude ?? [])
+    // The rows are read tier by tier, so the excluded ones have to be
+    // counted per tier: asking for "max plus the excluded" on the whole
+    // list would over-read one tier and under-fill the other.
+    const items = listForResume(store, { project_id, now, limit: max, exclude: skipped })
+    if (items.length === 0) return ""
+    const lines = items.slice(0, max).map((item) => {
+      const body = item.body.replace(/\s+/g, " ").trim()
+      const text = body.length > 200 ? `${body.slice(0, 200)}…` : body
+      return `- ${item.title}: ${text}`
+    })
+    return `Project: ${projectName}\n${lines.join("\n")}`
   }
 
   const forget = (id: string): boolean => {
@@ -332,25 +382,32 @@ export function createService(project_id: string, path: string): Service {
     flush()
     const now = Math.floor(Date.now() / 1000)
     const max = limit ?? 3
+    const text = query.toLowerCase()
+    const empty = query.trim().length === 0
     const light = isLightTask(query)
     const picked: Habit[] = []
-    const text = query.toLowerCase()
+    // The written habits do not take every slot. A project with three
+    // written habits would otherwise have no room for the built-in ones,
+    // and the built-in ones are the ones every task needs.
     for (const memory of listHabitMemories(store, { project_id, now })) {
-      if (picked.length >= max) break
+      if (picked.length >= Math.ceil(max / 2)) break
+      const tags = memory.keywords.map((keyword) => keyword.toLowerCase())
       const applies =
-        memory.keywords.length > 0
-          ? memory.keywords.some((keyword) => text.includes(keyword.toLowerCase()))
-          : light
+        empty ||
+        tags.includes(ALWAYS_TAG) ||
+        (tags.length > 0 ? tags.some((keyword) => text.includes(keyword)) : light)
       if (applies) picked.push({ id: "", title: memory.title, body: memory.body })
     }
     if (picked.length < max) {
-      for (const habit of pickHabits(query, { light, limit: max - picked.length })) {
-        picked.push(habit)
-      }
+      // An empty query means "show me everything", so every built-in habit
+      // fits - not only the ones a light task would get.
+      const builtins = empty
+        ? BUILTIN_HABITS.slice(0, max - picked.length)
+        : pickHabits(query, { light, limit: max - picked.length })
+      for (const habit of builtins) picked.push(habit)
     }
     return picked
   }
-
   const stats = () => {
     const now = Math.floor(Date.now() / 1000)
     const counts = countByTier(store, project_id, now)
@@ -369,6 +426,8 @@ export function createService(project_id: string, path: string): Service {
     feedback,
     feedbackMany,
     digest,
+    digestWithHits,
+    resume,
     habits,
     stats,
     flush,
@@ -390,14 +449,15 @@ export function createService(project_id: string, path: string): Service {
  * The instruction that rides with the memory.
  *
  * The agent has to know the store is there, or it never looks. The text is
- * one paragraph, and it says the three things that matter: the store is
- * yours, read it before you answer, and close the loop when you are done.
+ * three short sentences, because it is paid for on every request: say the
+ * store exists, say to read it before answering, say to close the loop.
+ *
+ * The details live in `memory_guides`, which the agent can read when it
+ * wants them. The instruction only has to make the agent reach for it.
  */
-export const MEMORY_INSTRUCTION = `This session has a memory store. It holds what previous sessions
-found out, so read it before you answer instead of working from scratch:
-recall what is already known, and do not guess what a memory would say.
-Write back what was expensive to learn, and report the outcome of every
-memory you used - a memory that was wrong is worse than no memory.`
+export const MEMORY_INSTRUCTION = `You have a memory store from previous sessions. Read it before
+answering, write back what was expensive to learn, and report how each memory
+you used turned out.`
 
 /**
  * The digest of the memories: the lines that go into the prompt.

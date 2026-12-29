@@ -144,8 +144,6 @@ Habits are injected automatically with every request they apply to, at the
 top of the prompt, before the memory. They are short on purpose: a habit is
 one line, and at most three of them ride along. The built-in ones are:
 
-- Memory loop: recall before work that was done before and cost something.
-  Write only what was expensive to learn. Close the loop with feedback.
 - Light task: a light task is answered and stopped. Nothing there is worth a
   memory - no write, no feedback, no cleanup.
 - Git workflow: work on a branch, commit with a semantic message, never push
@@ -157,10 +155,10 @@ A habit applies when the task names one of its words, or - for the light task
 habit - when the task is short and asks for an answer rather than a change.
 
 You can write a habit yourself: a memory of kind "habit" whose body is the
-instruction and whose tags are the words that make it apply. A habit body is
-cut to 240 characters, and it lives for a week unless it keeps being used -
-a standing instruction that lives for a year is a stale instruction with
-authority.
+instruction and whose tags are the words that make it apply. The tag
+"always" makes it apply to every task. A habit body is cut to 240
+characters, and it lives for a week unless it keeps being used - a standing
+instruction that lives for a year is a stale instruction with authority.
 
 Read the habits of a task with memory_habit.`,
 

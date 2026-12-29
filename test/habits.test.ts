@@ -24,9 +24,12 @@ describe("the habits", () => {
     expect(picked.length).toBeLessThanOrEqual(3)
   })
 
-  test("the memory loop always applies", () => {
-    const picked = pickHabits("anything at all")
-    expect(picked.map((habit) => habit.id)).toContain("memory-loop")
+  test("the memory loop is not a habit, it is the instruction", () => {
+    // The loop is carried by the instruction in the memory block, so it is
+    // not repeated as a habit. Paying for the same words twice on every
+    // request is waste.
+    const picked = pickHabits("anything at all").map((habit) => habit.id)
+    expect(picked).not.toContain("memory-loop")
   })
 
   test("the light habit applies only to a light task", () => {
@@ -63,8 +66,7 @@ describe("the habits", () => {
 })
 
 describe("the habit memories", () => {
-  test("a written habit rides along with a task that names its tag", () => {
-    const path = tempPath()
+  test("a written habit rides along with a task that names its tag", () => {    const path = tempPath()
     const service = createService("p1", path)
     service.writeMany([
       {
@@ -101,6 +103,25 @@ describe("the habit memories", () => {
     service.close()
   })
 
+  test("a written habit tagged always rides along with every task", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      {
+        title: "Never commit the lock file",
+        body: "The lock file is generated.",
+        tier: "long",
+        kind: "habit",
+        tags: ["always"],
+        scope: "project",
+        session_id: "s1",
+      },
+    ])
+    const picked = service.habits("implement the parser").map((habit) => habit.body).join(" ")
+    expect(picked).toContain("lock file")
+    service.close()
+  })
+
   test("a written habit body is cut to the limit", () => {
     const path = tempPath()
     const service = createService("p1", path)
@@ -122,6 +143,120 @@ describe("the habit memories", () => {
   })
 })
 
+describe("the resume text", () => {
+  test("it names the project", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      { title: "plan in progress", body: "the parser is half done", tier: "short", kind: "note", tags: [], scope: "project", session_id: "s1" },
+    ])
+    service.flush()
+    const resume = service.resume("opencode-memory", 6)
+    expect(resume).toContain("Project: opencode-memory")
+    expect(resume).toContain("plan in progress")
+    service.close()
+  })
+
+  test("it is empty when the store is empty", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    expect(service.resume("opencode-memory", 6)).toBe("")
+    service.close()
+  })
+
+  test("the open work comes before the old facts", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      { title: "an old fact", body: "a fact from long ago", tier: "long", kind: "fact", tags: [], scope: "project", session_id: "s1" },
+      { title: "an open note", body: "still working on this", tier: "short", kind: "note", tags: [], scope: "project", session_id: "s1" },
+    ])
+    service.flush()
+    const resume = service.resume("p", 6)
+    expect(resume.indexOf("an open note")).toBeLessThan(resume.indexOf("an old fact"))
+    service.close()
+  })
+
+  test("a long body is cut", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      { title: "a long note", body: "x".repeat(1000), tier: "short", kind: "note", tags: [], scope: "project", session_id: "s1" },
+    ])
+    service.flush()
+    const resume = service.resume("p", 6)
+    expect(resume.length).toBeLessThan(500)
+    service.close()
+  })
+
+  test("a memory the agent reported as wrong is left out", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    const written = service.writeMany([
+      { title: "the db is postgres", body: "a fact that turned out to be wrong", tier: "long", kind: "fact", tags: [], scope: "project", session_id: "s1" },
+    ])
+    service.flush()
+    service.feedback(written[0].id, "corrected")
+    expect(service.resume("p", 6)).toBe("")
+    service.close()
+  })
+
+  test("a habit is not repeated as project state", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      { title: "Never commit the lock file", body: "The lock file is generated.", tier: "long", kind: "habit", tags: ["always"], scope: "project", session_id: "s1" },
+    ])
+    service.flush()
+    expect(service.resume("p", 6)).toBe("")
+    service.close()
+  })
+
+  test("a memory the digest already served is left out", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    const written = service.writeMany([
+      { title: "the parser lives in internal/parser", body: "the path of the parser", tier: "long", kind: "fact", tags: [], scope: "project", session_id: "s1" },
+    ])
+    service.flush()
+    expect(service.resume("p", 6)).toContain("the parser")
+    expect(service.resume("p", 6, [written[0].id])).toBe("")
+    service.close()
+  })
+
+  test("leaving memories out does not make the block short", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    const many = []
+    for (let index = 0; index < 20; index++) {
+      many.push({ title: `fact ${index}`, body: "a durable fact", tier: "long" as const, kind: "fact" as const, tags: [], scope: "project" as const, session_id: "s1" })
+    }
+    service.writeMany(many)
+    service.flush()
+    const excluded = service.store.db.query("SELECT id FROM items LIMIT 4").all() as Array<{ id: string }>
+    const lines = service.resume("p", 6, excluded.map((row) => row.id)).split("\n").filter((line) => line.startsWith("- "))
+    expect(lines.length).toBe(6)
+    service.close()
+  })
+
+  test("the long tier keeps room even when there are many notes", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    const notes = []
+    for (let index = 0; index < 6; index++) {
+      notes.push({ title: `note ${index}`, body: "an open note", tier: "short" as const, kind: "note" as const, tags: [], scope: "project" as const, session_id: "s1" })
+    }
+    service.writeMany([
+      ...notes,
+      { title: "a durable fact", body: "a fact that outlives the notes", tier: "long", kind: "fact", tags: [], scope: "project", session_id: "s1" },
+    ])
+    service.flush()
+    const resume = service.resume("p", 4)
+    expect(resume).toContain("a durable fact")
+    service.close()
+  })
+})
+
 describe("the habit tool", () => {
   test("lists the habits of a task", async () => {
     const path = tempPath()
@@ -139,7 +274,8 @@ describe("the habit tool", () => {
     const tool = habitTool(service)
     const result = await tool.execute({})
     const content = String((result as { content: string }).content)
-    expect(content).toContain("Memory loop")
+    expect(content).toContain("Git workflow")
+    expect(content).toContain("Light task")
     service.close()
   })
 })
