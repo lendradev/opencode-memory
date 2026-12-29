@@ -156,11 +156,27 @@ are this plugin's own.
 | `memory_habit` | Listing the habits that ride along with a task |
 | `memory_write` | Storing one memory |
 | `memory_write_bulk` | Storing many memories in one transaction |
-| `memory_recall` | Searching memories |
+| `memory_update` | Changing a memory in place, keeping its id and its history |
+| `memory_recall` | Searching memories, by kind or by tag |
 | `memory_feedback` | Reporting the outcome of one memory |
 | `memory_feedback_bulk` | Reporting the outcome of many memories |
 | `memory_forget` | Removing one memory |
 | `memory_forget_bulk` | Removing many memories in one transaction |
+| `memory_stats` | Reporting the state of the store |
+| `memory_audit` | Reporting the memories that want attention |
+| `memory_export` | Handing the memories over as JSON, in pages |
+| `memory_import` | Taking memories in from JSON |
+
+A wrong memory can be put right: `memory_write` with `supersedes` names the
+memory it replaces, writes the new one even though the two say the same
+thing, and marks the old one as corrected with the new body as its
+correction. The text of a correction is kept, so a later session that meets
+the same wrong memory can read what it should have said.
+
+The store is one SQLite file, and a file is a poor way to move memories
+somewhere else - the schema, the index and the row ids come with it.
+`memory_export` hands over plain records instead, so whatever holds the
+memories next can read them without knowing SQLite.
 
 ## Habits
 
@@ -196,7 +212,7 @@ block comes back then, along with the habits and the memory instruction.
 
 ```bash
 bun install
-bun test          # 98 tests
+bun test          # 145 tests
 bun run typecheck # tsc --noEmit
 ```
 

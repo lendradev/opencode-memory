@@ -167,7 +167,11 @@ export function overlap(a: Set<string>, b: Set<string>): number {
   if (a.size === 0 || b.size === 0) return 0
   let shared = 0
   for (const token of a) if (b.has(token)) shared++
-  return shared / new Set([...a, ...b]).size
+  // The union is the size of both minus what they share - counting it that
+  // way saves building the union itself, which is what the audit paid for:
+  // it compares thousands of pairs, and a new Set of a few hundred tokens
+  // for each of them was the whole cost of the walk.
+  return shared / (a.size + b.size - shared)
 }
 
 /**
@@ -228,6 +232,15 @@ export function search(
      * again in the digest pays for the same words twice on every request.
      */
     readonly excludeKinds?: readonly string[]
+    /** The kinds to keep. Empty means every kind. */
+    readonly kinds?: readonly string[]
+    /**
+     * The tags to keep.
+     *
+     * A tag is a word the memory was written with. Keeping one tag means
+     * "every memory filed under this word".
+     */
+    readonly tags?: readonly string[]
   },
 ): Hit[] {
   const terms = queryTerms(query)
@@ -236,6 +249,13 @@ export function search(
   const expiryClause = options.includeExpired ? "" : "AND i.expires_at > ?"
   const kindFilter = options.excludeKinds?.length
     ? `AND i.kind NOT IN (${options.excludeKinds.map(() => "?").join(",")})`
+    : ""
+  const kindsFilter = options.kinds?.length ? `AND i.kind IN (${options.kinds.map(() => "?").join(",")})` : ""
+  // The tags of a memory are one space-separated column. A tag is matched as
+  // a whole word, so "api" does not match "apidocs" and "token" does not
+  // match "tokenizer".
+  const tagsFilter = options.tags?.length
+    ? `AND (${options.tags.map(() => "((' ' || i.tags || ' ') LIKE ? ESCAPE '\\')").join(" OR ")})`
     : ""
   const args = [
     TITLE_WEIGHT,
@@ -246,6 +266,8 @@ export function search(
     ...options.tiers,
     ...(options.includeExpired ? [] : [options.now]),
     ...(options.excludeKinds ?? []),
+    ...(options.kinds ?? []),
+    ...(options.tags ?? []).map((tag) => `% ${likeEscape(tag)} %`),
   ]
   const rows = store.db
     .query(
@@ -259,6 +281,8 @@ export function search(
           AND i.tier IN (${tierFilter})
           ${expiryClause}
           ${kindFilter}
+          ${kindsFilter}
+          ${tagsFilter}
         ORDER BY rank
         LIMIT 100`,
     )
@@ -293,6 +317,8 @@ function substringHits(
     readonly now: number
     readonly includeExpired?: boolean
     readonly excludeKinds?: readonly string[]
+    readonly kinds?: readonly string[]
+    readonly tags?: readonly string[]
   },
 ): Hit[] {
   const longTerms = terms.filter((term) => term.length >= 3)
@@ -301,6 +327,10 @@ function substringHits(
   const expiryClause = options.includeExpired ? "" : "AND expires_at > ?"
   const kindFilter = options.excludeKinds?.length
     ? `AND kind NOT IN (${options.excludeKinds.map(() => "?").join(",")})`
+    : ""
+  const kindsFilter = options.kinds?.length ? `AND kind IN (${options.kinds.map(() => "?").join(",")})` : ""
+  const tagsFilter = options.tags?.length
+    ? `AND (${options.tags.map(() => "((' ' || tags || ' ') LIKE ? ESCAPE '\\')").join(" OR ")})`
     : ""
   const rows = store.db
     .query(
@@ -311,6 +341,8 @@ function substringHits(
           AND tier IN (${tierFilter})
           ${expiryClause}
           ${kindFilter}
+          ${kindsFilter}
+          ${tagsFilter}
           AND (${longTerms.map(() => "(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')").join(" OR ")})
         ORDER BY updated_at DESC
         LIMIT 200`,
@@ -320,6 +352,8 @@ function substringHits(
       ...options.tiers,
       ...(options.includeExpired ? [] : [options.now]),
       ...(options.excludeKinds ?? []),
+      ...(options.kinds ?? []),
+      ...(options.tags ?? []).map((tag) => `% ${likeEscape(tag)} %`),
       ...longTerms.flatMap((term) => {
         const pattern = `%${likeEscape(term)}%`
         return [pattern, pattern]
@@ -430,6 +464,153 @@ export function countByTier(
 }
 
 /**
+ * The memories of a project that want attention.
+ *
+ * An audit is not a search: it asks what is wrong with the store itself.
+ * Four things make a memory worth a look:
+ *
+ * - it was reported as wrong and is still being served;
+ * - it is a habit that nothing applies any more - a standing instruction
+ *   with nobody to stand it down;
+ * - it is a memory nobody has used since it was written;
+ * - two memories that say the same thing, in the same scope.
+ *
+ * The report names the memories, because the point of an audit is to let an
+ * agent act on it: forget, update, or write a correction.
+ *
+ * The overlap for "says the same thing" is looser than the one the write
+ * path uses. The write path refuses a memory that is the same as one it
+ * already holds, so the two it lets through - the ones that are nearly the
+ * same but not quite - are exactly the ones an audit should point at.
+ */
+const AUDIT_OVERLAP = 0.65
+
+/**
+ * How many tokens two memories must share before they are compared.
+ *
+ * Two memories that overlap by 0.65 share at least a third of their tokens
+ * together, so a pair that shares only one word cannot be a match. Skipping
+ * those pairs is what keeps the audit from being a quadratic walk: the
+ * candidates come from an index of the tokens, not from every other memory.
+ */
+const AUDIT_MIN_SHARED = 2
+
+/**
+ * How many memories the audit looks at.
+ *
+ * The walk is quadratic in the worst case, and a store that holds thousands
+ * of memories would take seconds. The audit is a report, not a census: it
+ * looks at the newest memories, which are the ones worth a look, and stops.
+ */
+const AUDIT_SCAN_LIMIT = 400
+
+/**
+ * The share of the store a word has to be in before it stops counting.
+ *
+ * A word that is in a fifth of the memories is a word of the language, not
+ * a word of a memory - "the", "and", "of". Such a word puts every memory in
+ * the candidate list of every other one, which is what made the audit walk
+ * a store of a hundred memories in a sixth of a second. A word that is rare
+ * is the one that tells two memories apart.
+ */
+const AUDIT_COMMON_SHARE = 0.2
+
+export function auditItems(
+  store: Store,
+  options: { readonly project_id: string; readonly now: number; readonly limit: number },
+): Array<{ reason: string; item: Item }> {
+  const rows = store.db
+    .query(
+      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at, correction
+         FROM items
+        WHERE (project_id = ? OR project_id = 'global')
+          AND expires_at > ?
+        ORDER BY updated_at DESC
+        LIMIT ?`,
+    )
+    .all(options.project_id, options.now, AUDIT_SCAN_LIMIT) as Array<Record<string, unknown>>
+
+  const findings: Array<{ reason: string; item: Item }> = []
+  // The audit stops when it has enough to report. A store with thousands of
+  // memories would otherwise be walked in full for a list that holds twenty.
+  const max = options.limit
+  // The index of the tokens: for every word, the memories that hold it. A
+  // memory that says the same thing as another one shares words with it, so
+  // the candidates come from here.
+  const index = new Map<string, number[]>()
+  const items: Item[] = []
+  const tokenSets: Set<string>[] = []
+
+  for (const row of rows) {
+    const item = toHit(row, options.now).item
+    // The cached tokenizer: the same bodies are tokenized over and over when
+    // a store is scanned again, and the cache is keyed by their hash.
+    const tokens = tokensOf(item.title, item.body)
+    const position = items.length
+    items.push(item)
+    tokenSets.push(tokens)
+  }
+
+  // How often a word is held. A word that is in a fifth of the memories is
+  // a word of the language, and it would put every memory in the candidate
+  // list of every other one.
+  const frequency = new Map<string, number>()
+  for (const tokens of tokenSets) {
+    for (const token of tokens) frequency.set(token, (frequency.get(token) ?? 0) + 1)
+  }
+  const common = Math.max(2, Math.floor(items.length * AUDIT_COMMON_SHARE))
+  for (let position = 0; position < items.length; position++) {
+    for (const token of tokenSets[position]) {
+      if ((frequency.get(token) ?? 0) > common) continue
+      const holders = index.get(token)
+      if (holders) holders.push(position)
+      else index.set(token, [position])
+    }
+  }
+
+  const shared = new Map<number, number>()
+  for (let position = 0; position < items.length; position++) {
+    if (findings.length >= max) break
+    const item = items[position]
+
+    // A memory that was found wrong, and is still alive.
+    if (item.corrected_at > 0) {
+      findings.push({ reason: "was reported as wrong", item })
+    }
+    // A habit that nothing applies to any more. A standing instruction with
+    // no task to stand in is a rule nobody follows.
+    if (item.kind === "habit" && item.use_count === 0) {
+      findings.push({ reason: "a habit that nothing has applied to yet", item })
+    }
+    // A memory nobody has used. It may be right, but nothing says so.
+    if (item.kind !== "habit" && item.use_count === 0 && item.feedback === 0) {
+      findings.push({ reason: "never used", item })
+    }
+
+    // Two memories that say the same thing. Only the memories that share
+    // enough words with this one are looked at.
+    shared.clear()
+    for (const token of tokenSets[position]) {
+      if ((frequency.get(token) ?? 0) > common) continue
+      const holders = index.get(token)
+      if (!holders) continue
+      for (const other of holders) {
+        if (other === position) continue
+        shared.set(other, (shared.get(other) ?? 0) + 1)
+      }
+    }
+    for (const [other, count] of shared) {
+      if (count < AUDIT_MIN_SHARED) continue
+      if (overlap(tokenSets[position], tokenSets[other]) >= AUDIT_OVERLAP) {
+        findings.push({ reason: `says the same thing as ${items[other].id}`, item })
+      }
+    }
+  }
+
+  return findings.slice(0, max)
+}
+
+/**
  * The habit memories of one project.
  *
  * A habit can be built in (see habits.ts) or written by the agent as a memory
@@ -509,6 +690,75 @@ export function findDuplicate(
 }
 
 /**
+ * Every item of the store, as plain data.
+ *
+ * This is the way out of the file. The store is one SQLite file, and a file
+ * is a poor way to move memories to another engine: the schema, the index and
+ * the row ids all come with it. A plain list of records does not, so
+ * whatever holds the memories next can read them without knowing SQLite.
+ */
+export function exportItems(store: Store): Item[] {
+  const rows = store.db
+    .query(
+      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at, correction
+         FROM items
+        ORDER BY created_at`,
+    )
+    .all() as Array<Record<string, unknown>>
+  return rows.map((row) => toHit(row, 0).item)
+}
+
+/**
+ * Writes a list of records into the store.
+ *
+ * The records are written as they are: the id, the lifetime and the
+ * feedback all come along, so an import does not restart the life of a
+ * memory that was already corrected.
+ *
+ * A record whose id is already in the store is left alone. An import is
+ * usually a restore, and a restore that overwrites a memory with a copy of
+ * itself would lose whatever changed in between - and a restore that is run
+ * twice must not change the store the second time. A record that means to
+ * replace a memory uses memory_update, which says so.
+ */
+export function importItems(store: Store, items: readonly Item[]): { written: number; skipped: number } {
+  if (items.length === 0) return { written: 0, skipped: 0 }
+  const insert = store.db.query(
+    `INSERT INTO items (id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at, correction)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO NOTHING`,
+  )
+  let written = 0
+  let skipped = 0
+  store.db.transaction(() => {
+    for (const item of items) {
+      const result = insert.run(
+        item.id,
+        item.tier,
+        item.kind,
+        item.title,
+        item.body,
+        item.tags.join(" "),
+        item.project_id,
+        item.session_id,
+        item.created_at,
+        item.updated_at,
+        item.expires_at,
+        item.ttl_hours,
+        item.use_count,
+        item.last_used,
+        item.feedback,
+        item.corrected_at,
+        item.correction ?? "",
+      )
+      if (Number(result.changes) > 0) written++
+      else skipped++
+    }
+  })()
+  return { written, skipped }
+}
+
+/**
  * Records that an item was served to a caller, and gives it more life.
  *
  * A memory that is recalled is a memory that proved useful, so its expiry
@@ -529,9 +779,22 @@ export function touch(store: Store, id: string, now: number, ttlHours: number): 
  */
 export function listRecent(
   store: Store,
-  options: { readonly project_id: string; readonly limit: number; readonly now: number; readonly tiers: readonly Tier[] },
+  options: {
+    readonly project_id: string
+    readonly limit: number
+    readonly now: number
+    readonly tiers: readonly Tier[]
+    /** The kinds to keep. Empty means every kind. */
+    readonly kinds?: readonly string[]
+    /** The tags to keep, matched as a whole word. */
+    readonly tags?: readonly string[]
+  },
 ): Item[] {
   const tierFilter = options.tiers.map(() => "?").join(",")
+  const kindsFilter = options.kinds?.length ? `AND kind IN (${options.kinds.map(() => "?").join(",")})` : ""
+  const tagsFilter = options.tags?.length
+    ? `AND (${options.tags.map(() => "((' ' || tags || ' ') LIKE ? ESCAPE '\\')").join(" OR ")})`
+    : ""
   const rows = store.db
     .query(
       `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at, correction
@@ -539,10 +802,19 @@ export function listRecent(
         WHERE (project_id = ? OR project_id = 'global')
           AND expires_at > ?
           AND tier IN (${tierFilter})
+          ${kindsFilter}
+          ${tagsFilter}
         ORDER BY updated_at DESC
         LIMIT ?`,
     )
-    .all(options.project_id, options.now, ...options.tiers, options.limit) as Array<Record<string, unknown>>
+    .all(
+      options.project_id,
+      options.now,
+      ...options.tiers,
+      ...(options.kinds ?? []),
+      ...(options.tags ?? []).map((tag) => `% ${likeEscape(tag)} %`),
+      options.limit,
+    ) as Array<Record<string, unknown>>
   return rows.map((row) => toHit(row, options.now).item)
 }
 
@@ -666,6 +938,38 @@ export function recordFeedback(
     )
     .run(feedback, corrected, expires, ttl, text, text, id)
   return { feedback, expires_at: expires }
+}
+
+/**
+ * Changes the text of a memory in place.
+ *
+ * The id, the lifetime and the feedback stay: the memory is the same memory,
+ * with a better body. A new write would throw all three away and would also
+ * have to pass the duplicate check - and a body that now says something
+ * slightly different looks like a duplicate of the one it replaces.
+ *
+ * The search index follows, through the update trigger on the table.
+ */
+export function updateItem(
+  store: Store,
+  id: string,
+  changes: { readonly title?: string; readonly body?: string; readonly tags?: readonly string[] },
+  now: number,
+): boolean {
+  const row = store.db.query("SELECT title, body, tags FROM items WHERE id = ?").get(id) as
+    | { title: string; body: string; tags: string }
+    | null
+  if (!row) return false
+  // An empty change is not a change: a body that was emptied is a memory
+  // with nothing in it, and a title that was emptied is a memory nobody can
+  // find. An empty value means "keep what is there".
+  const title = changes.title?.trim() || row.title
+  const body = changes.body?.trim() || row.body
+  const tags = changes.tags?.length ? changes.tags.join(" ") : row.tags
+  const result = store.db
+    .query("UPDATE items SET title = ?, body = ?, tags = ?, updated_at = ? WHERE id = ?")
+    .run(title, body, tags, now, id)
+  return Number(result.changes) > 0
 }
 
 /**

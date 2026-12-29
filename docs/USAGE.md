@@ -209,11 +209,16 @@ one transaction.
 | `memory_habit` | Listing the habits that ride along with a task |
 | `memory_write` | Storing one memory |
 | `memory_write_bulk` | Storing many memories at once |
+| `memory_update` | Changing a memory in place |
 | `memory_recall` | Searching memories |
 | `memory_feedback` | Reporting the outcome of one memory |
 | `memory_feedback_bulk` | Reporting the outcome of many memories |
 | `memory_forget` | Removing one memory |
 | `memory_forget_bulk` | Removing many memories at once |
+| `memory_stats` | Reporting the state of the store |
+| `memory_audit` | Reporting the memories that want attention |
+| `memory_export` | Handing the memories over as JSON |
+| `memory_import` | Taking memories in from JSON |
 
 ### `memory_guides`
 
@@ -226,7 +231,7 @@ tier and kind to use, what the ranking rewards, and how feedback changes it.
 
 | Field | Required | Meaning |
 |---|---|---|
-| `topic` | no | `workflow` (default), `tiers`, `scope`, `search`, `feedback`, `habits`, `bulk`, `all` |
+| `topic` | no | `workflow` (default), `tiers`, `scope`, `search`, `feedback`, `habits`, `bulk`, `upkeep`, `all` |
 
 An unknown topic falls back to `workflow` - the part an agent needs first.
 
@@ -322,7 +327,7 @@ Stores one memory.
 | `body` | yes | The memory itself: the fact, the finding, the note |
 | `tier` | no | `short` (default) or `long` |
 | `kind` | no | `note` (default), `fact`, `lesson`, `decision`, `procedure`, `cache`, `habit` |
-| `tags` | no | Words the next search would use |
+| `tags` | no | Words the next search would use. A tag holds one word: a tag with a space would be filed under two words, so it is dropped |
 | `ttl_hours` | no | Overrides the TTL; the kind floor still applies |
 | `scope` | no | `project` (default) or `global` (long tier only) |
 | `supersedes` | no | The id of the memory this one replaces |
@@ -355,13 +360,15 @@ now marked as corrected.` The id of the wrong memory comes from
 Searches memories.
 
 ```json
-{ "query": "sqlite osv", "tier": "long", "limit": 5 }
+{ "query": "sqlite osv", "tier": "long", "kind": "cache", "tag": "osv", "limit": 5 }
 ```
 
 | Field | Required | Meaning |
 |---|---|---|
 | `query` | no | The search words. Leave it out to see the most recent memories |
 | `tier` | no | `short` or `long`; leave it out for both |
+| `kind` | no | One kind only; leave it out for all of them |
+| `tag` | no | One tag only, matched as a whole word; leave it out for all of them |
 | `limit` | no | Default 5, maximum 20 |
 
 Output:
@@ -373,6 +380,10 @@ Output:
 
 **The `id` is always in the output line.** `memory_forget` needs it, and an
 agent that cannot get the id cannot remove a wrong memory.
+
+The `kind` and the `tag` narrow the search, so "every lesson about the
+parser" is one call instead of reading everything and picking by hand. The
+tag is matched as a whole word: `api` does not match `apidocs`.
 
 Search: FTS5 on whole words (`porter unicode61`), with a scan over the
 scoped rows as the fallback when no whole word matches - natural language
@@ -388,6 +399,104 @@ signal "this keeps being useful" is lost, and a wrong memory can stay at
 the top of the ranking just because it keeps coming up. The cap of 12 makes
 the reinforcement mean something while never letting usage outweigh the
 match itself.
+
+### `memory_update`
+
+Changes a memory in place.
+
+```json
+{ "id": "8f3a...", "body": "v1.62.0, no advisory reported.", "tags": ["osv", "sqlite"] }
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `id` | yes | The memory to change |
+| `title` | no | The new title; leave it out to keep the current one |
+| `body` | no | The new body; leave it out to keep the current one |
+| `tags` | no | The new tags; leave it out to keep the current ones |
+
+The id, the lifetime and the feedback stay. A memory that is right but says
+it badly is not a memory to throw away and write again: the new one would get
+a new id, a new lifetime and no feedback, and the old one would sit there
+next to it. The search index follows the change.
+
+To replace a memory that is *factually wrong*, use `memory_write` with
+`supersedes` instead - that also marks the old one as corrected.
+
+### `memory_stats`
+
+Reports the state of the store for this project.
+
+```
+- notes: 12
+- facts: 88
+- habits: 2
+- expired: 0
+- queued writes: 0
+```
+
+### `memory_audit`
+
+Reports the memories that want attention. An audit is not a search: it asks
+what is wrong with the store itself.
+
+```
+3 memories want attention:
+- the parser lives in internal/store (says the same thing as 91c2...) id=8f3a...
+- Never commit the lock file (a habit that nothing has applied to yet) id=2b60...
+- Midtrans versioning (was reported as wrong) id=5d8e...
+```
+
+Four things make a memory worth a look: it was reported as wrong and is
+still served; it is a habit that nothing applies to any more; it is a memory
+nobody has used; two memories say the same thing. The id is in the output,
+so a finding can be acted on with `memory_forget`, `memory_update`, or a
+correction.
+
+The overlap for "says the same thing" is looser than the one the write path
+uses (0.65 against 0.85). The write path refuses a memory that is the same
+as one it already holds, so the two that get through - the ones that are
+nearly the same but not quite - are exactly the ones an audit should point
+at.
+
+### `memory_export` and `memory_import`
+
+Hand the memories over as JSON, and take them in again.
+
+```json
+// memory_export
+{ "tier": "long", "kind": "fact", "limit": 50, "offset": 0 }
+```
+
+The export comes in pages, because the store of a big project is a lot of
+text - 129 memories was 350 KB of JSON. The result says how many there are
+in all, and `offset` walks through them.
+
+Each record carries its id, tier, kind, tags, lifetime and feedback, so an
+import restores the memories as they are instead of restarting their life.
+
+```json
+// memory_import
+{ "text": "<the JSON of an export>" }
+```
+
+The records come from outside, so they are checked: a record without a
+title is not a memory, and a record with a broken number is not a
+timestamp. Both are counted as skipped rather than written as something
+empty.
+
+A record whose id is already in the store is left alone. An import is
+usually a restore, and a restore that overwrites a memory with a copy of
+itself would lose whatever changed in between - and a restore that is run
+twice must not change the store the second time. To change a memory that is
+already there, use `memory_update`.
+
+A record that is not global is filed under the project it is imported into.
+The project id of a record is a hash of a path on the machine it was
+written on, so on another machine that hash names nothing.
+
+The import holds a habit to a week, like the write path does: a record
+that says a habit lives for ten years does not get to make that true.
 
 ### `memory_feedback`
 
@@ -641,7 +750,7 @@ the tool names and the shape of their inputs.
 const tools = [
   {
     name: "memory_guides",
-    input: { topic: '"workflow" | "tiers" | "scope" | "search" | "feedback" | "habits" | "bulk" | "all"' },
+    input: { topic: '"workflow" | "tiers" | "scope" | "search" | "feedback" | "habits" | "bulk" | "upkeep" | "all"' },
     // -> the guide as text
   },
   {
@@ -651,7 +760,7 @@ const tools = [
   },
   {
     name: "memory_recall",
-    input: { query: "string", tier: '"short" | "long"', limit: "number" },
+    input: { query: "string", tier: '"short" | "long"', kind: "string", tag: "string", limit: "number" },
     // -> "- [long] title (date) id=uuid\n  body"
   },
   {
@@ -667,6 +776,11 @@ const tools = [
       supersedes: "uuid",
     },
     // -> "Stored as <uuid> in the <tier> tier."
+  },
+  {
+    name: "memory_update",
+    input: { id: "uuid", title: "string", body: "string", tags: "string[]" },
+    // -> "Updated <uuid>."
   },
   {
     name: "memory_forget",
@@ -695,6 +809,26 @@ const tools = [
     name: "memory_feedback_bulk",
     input: { items: "Array<{ id, outcome, correction }>" },
     // -> "Recorded 2 outcomes in one transaction.\n- <id>: 1"
+  },
+  {
+    name: "memory_stats",
+    input: {},
+    // -> "- notes: 12\n- facts: 88\n- habits: 2\n- expired: 0\n- queued writes: 0"
+  },
+  {
+    name: "memory_audit",
+    input: { limit: "number" },
+    // -> "3 memories want attention:\n- title (reason) id=uuid"
+  },
+  {
+    name: "memory_export",
+    input: { tier: '"short" | "long"', kind: "string", limit: "number", offset: "number" },
+    // -> "129 memories, showing 50 from 0.\n{ \"version\": 1, \"items\": [...] }"
+  },
+  {
+    name: "memory_import",
+    input: { items: "Array<object>", text: "string" },
+    // -> "Wrote 2 memories."
   },
 ]
 ```
@@ -742,7 +876,8 @@ twice.
 
 - Embedding / vector search. FTS5 plus a substring scan is enough, and it
   needs no external model and no extra dependency.
-- Sync between machines.
+- Sync between machines. `memory_export` and `memory_import` move the
+  memories, but nothing moves them on its own.
 - An interactive TUI panel. The counter is read-only.
 - Integration with an existing memory store. This plugin has its own file,
   so an existing store is left untouched.

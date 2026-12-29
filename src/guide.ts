@@ -11,7 +11,7 @@
  */
 
 /** The topics the guide can answer. */
-export const GUIDE_TOPICS = ["workflow", "tiers", "scope", "search", "feedback", "habits", "bulk", "all"] as const
+export const GUIDE_TOPICS = ["workflow", "tiers", "scope", "search", "feedback", "habits", "bulk", "upkeep", "all"] as const
 
 export type GuideTopic = (typeof GUIDE_TOPICS)[number]
 
@@ -41,7 +41,8 @@ Recall before, write after, close the loop.
    transaction - cheaper than the single tool called repeatedly.
 
 Tools: memory_recall, memory_write, memory_write_bulk, memory_feedback,
-memory_feedback_bulk, memory_forget, memory_forget_bulk.`,
+memory_feedback_bulk, memory_forget, memory_forget_bulk, memory_update,
+memory_stats, memory_audit, memory_export, memory_import.`,
 
   tiers: `## Memory: tier, kind, TTL
 
@@ -114,7 +115,13 @@ feedback weight.
 
 A query of one or two words is enough. Leave the query out to list the most
 recent memories instead - that is how you find the id of a memory you want
-to remove.`,
+to remove.
+
+A recall can be narrowed: \`kind\` keeps one kind of memory, \`tag\` keeps
+the memories filed under one word. The tag is matched as a whole word, so
+"api" does not match "apidocs". Use them when you want one family of
+memories - "every lesson about the parser" - instead of reading everything
+and picking by hand.`,
 
   feedback: `## Memory: closing the loop
 
@@ -189,6 +196,37 @@ five.
 The duplicate check runs inside a batch too, so two items of one batch that
 say the same thing do not both land. An unknown id is reported back without
 stopping the rest of the batch.`,
+
+  upkeep: `## Memory: the upkeep tools
+
+Four tools that are not about adding a memory, but about the store itself.
+
+| tool | For |
+|---|---|
+| memory_update | changing a memory that is right but says it badly |
+| memory_stats | the state of the store: notes, facts, habits, expired, queued |
+| memory_audit | the memories that want attention |
+| memory_export / memory_import | moving the memories to another store, or back |
+
+**memory_update** changes the text and keeps the id, the lifetime and the
+feedback. A memory that is nearly right is not a memory to throw away and
+write again - the new one would get a new id and no feedback, and the old
+one would sit there next to it. Use it for a wrong detail or a stale line.
+For a memory that is factually wrong, use memory_write with supersedes
+instead - that also marks the old one as corrected.
+
+**memory_audit** asks what is wrong with the store, not what matches a
+word. It names the memories that were reported as wrong and are still
+served, the habits nothing applies to any more, the memories nobody used,
+and the ones that say the same thing as another. The id is in the output, so
+a finding can be acted on.
+
+**memory_export** hands the memories over as JSON, in pages - the store of
+a big project is a lot of text, so it comes with a limit and an offset.
+**memory_import** takes them in again; a record that is not a memory is
+counted as skipped, not written as something empty. A record that is
+already in the store is left alone - an import is a restore, and a restore
+must not change what is already there.`,
 }
 
 /**

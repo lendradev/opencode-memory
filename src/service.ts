@@ -10,8 +10,11 @@ import { randomUUID } from "node:crypto"
 import { openStore, type NewItem, type Store } from "./db"
 import { GLOBAL_SCOPE } from "./paths"
 import {
+  auditItems,
   countByTier,
+  exportItems as exportAll,
   findDuplicate,
+  importItems as importAll,
   KIND_MAX_HOURS,
   KIND_MIN_HOURS,
   listHabitMemories,
@@ -24,6 +27,7 @@ import {
   search,
   tokenize,
   touch,
+  updateItem,
   TTL_HOURS,
   type FeedbackOutcome,
   type Hit,
@@ -110,11 +114,42 @@ export interface Service {
   recall(query: string, options: { tier?: Tier; limit?: number }): Hit[]
   /** The recall that goes into the prompt: the habits are left out. */
   recallForPrompt(query: string, options: { tier?: Tier; limit?: number }): Hit[]
+  /**
+   * The recall with a filter.
+   *
+   * The kind and the tag narrow what comes back: "every lesson about the
+   * parser" is one call instead of reading everything and picking by hand.
+   */
+  recallFiltered(
+    query: string,
+    options: { tier?: Tier; limit?: number; kind?: string; tag?: string },
+  ): Hit[]
   /** The most recent memories, newest first. This is how an agent finds an id. */
   recent(options: { tier?: Tier; limit?: number }): Item[]
   forget(id: string): boolean
   /** Removes several memories at once, in one transaction. */
   forgetMany(ids: readonly string[]): number
+  /**
+   * Changes the text of a memory in place.
+   *
+   * The id, the lifetime and the feedback stay - it is the same memory with
+   * a better body.
+   */
+  update(
+    id: string,
+    changes: { readonly title?: string; readonly body?: string; readonly tags?: readonly string[] },
+  ): boolean
+  /** Every memory of the store, as plain records. */
+  exportItems(): Item[]
+  /**
+   * Writes records into the store.
+   *
+   * The records come from outside, so they are checked before they are
+   * written: a record without a title or a body is not a memory.
+   */
+  importItems(items: readonly unknown[]): { written: number; skipped: number }
+  /** The memories of the project that want attention. */
+  audit(limit?: number): Array<{ reason: string; item: Item }>
   /** The outcome of a memory that was used: useful, dead end, or corrected. */
   feedback(
     id: string,
@@ -306,6 +341,49 @@ export function createService(project_id: string, path: string): Service {
     for (const hit of hits) touch(store, hit.item.id, now, hit.item.ttl_hours)
     return hits
   }
+
+  /**
+   * The recall with a filter.
+   *
+   * The kind and the tag narrow what comes back, so an agent that wants
+   * "every lesson about the parser" does not have to read everything and pick
+   * by hand. The tag is matched as a whole word, so "api" does not match
+   * "apidocs".
+   *
+   * An empty query means "the newest ones", the same as an unfiltered
+   * recall - with a filter it means "the newest ones of this family".
+   */
+  const recallFiltered = (
+    query: string,
+    options: { tier?: Tier; limit?: number; kind?: string; tag?: string } = {},
+  ): Hit[] => {
+    flush()
+    const now = Math.floor(Date.now() / 1000)
+    const tiers = options.tier ? [options.tier] : (["short", "long"] as const)
+    const kind = options.kind?.trim()
+    const tag = options.tag?.trim()
+    if (!query.trim()) {
+      const items = listRecent(store, {
+        project_id,
+        limit: options.limit ?? 5,
+        now,
+        tiers: [...tiers],
+        kinds: kind ? [kind] : undefined,
+        tags: tag ? [tag] : undefined,
+      })
+      return items.map((item) => ({ item, relevance: 0, score: 0 }))
+    }
+    const hits = search(store, query, {
+      project_id,
+      tiers: [...tiers],
+      limit: options.limit ?? 5,
+      now,
+      kinds: kind ? [kind] : undefined,
+      tags: tag ? [tag] : undefined,
+    })
+    for (const hit of hits) touch(store, hit.item.id, now, hit.item.ttl_hours)
+    return hits
+  }
   const recent = (options: { tier?: Tier; limit?: number } = {}): Item[] => {
     flush()
     const now = Math.floor(Date.now() / 1000)
@@ -378,6 +456,69 @@ export function createService(project_id: string, path: string): Service {
     const removed = remove(store, id)
     if (removed) digestCache = undefined
     return removed
+  }
+
+  /**
+   * Changes the text of a memory in place.
+   *
+   * The id, the lifetime and the feedback stay: it is the same memory with a
+   * better body. The update trigger keeps the search index in step.
+   */
+  const update = (
+    id: string,
+    changes: { readonly title?: string; readonly body?: string; readonly tags?: readonly string[] },
+  ): boolean => {
+    flush()
+    const changed = updateItem(store, id, changes, Math.floor(Date.now() / 1000))
+    if (changed) digestCache = undefined
+    return changed
+  }
+
+  const exportItems = (): Item[] => {
+    flush()
+    return exportAll(store)
+  }
+
+  /**
+   * The memories of the project that want attention.
+   *
+   * An audit is not a search: it asks what is wrong with the store itself -
+   * the memories that were found wrong and are still served, the habits that
+   * nothing applies to, the memories nobody used, and the ones that say the
+   * same thing as another.
+   */
+  const audit = (limit?: number): Array<{ reason: string; item: Item }> => {
+    flush()
+    return auditItems(store, { project_id, now: Math.floor(Date.now() / 1000), limit: limit ?? 20 })
+  }
+
+  /**
+   * Writes records into the store.
+   *
+   * The records come from outside the plugin, so each one is checked before
+   * it is written. A record without a title or a body is not a memory, and
+   * a record with a broken number is not a timestamp - both are counted as
+   * skipped rather than written as something empty.
+   *
+   * A record whose id is already in the store is left alone: an import is
+   * usually a restore, and a restore must not change what is already there.
+   */
+  const importItems = (items: readonly unknown[]): { written: number; skipped: number } => {
+    flush()
+    const now = Math.floor(Date.now() / 1000)
+    const records: Item[] = []
+    let invalid = 0
+    for (const entry of items) {
+      const record = readItem(entry, project_id)
+      if (!record) {
+        invalid++
+        continue
+      }
+      records.push(record)
+    }
+    const result = importAll(store, records)
+    if (result.written > 0) digestCache = undefined
+    return { written: result.written, skipped: invalid + result.skipped }
   }
 
   /**
@@ -500,9 +641,14 @@ export function createService(project_id: string, path: string): Service {
     writeMany,
     recall,
     recallForPrompt,
+    recallFiltered,
     recent,
     forget,
     forgetMany,
+    update,
+    exportItems,
+    importItems,
+    audit,
     feedback,
     feedbackMany,
     digest,
@@ -522,6 +668,77 @@ export function createService(project_id: string, path: string): Service {
       store.checkpoint()
       store.close()
     },
+  }
+}
+
+/**
+ * Reads one record out of untrusted input.
+ *
+ * The records come from a file or a tool argument, so nothing in them can be
+ * trusted: a title has to be a string, a timestamp has to be a number, and
+ * a tier has to be one of the two. A record that fails any of that is not
+ * written - it is counted as skipped.
+ */
+function readItem(entry: unknown, project_id: string): Item | undefined {
+  if (!entry || typeof entry !== "object") return undefined
+  const raw = entry as Record<string, unknown>
+  const title = String(raw.title ?? "").trim()
+  if (!title) return undefined
+  const body = String(raw.body ?? "").trim()
+  const tier = raw.tier === "short" || raw.tier === "long" ? raw.tier : "short"
+  const kind = String(raw.kind ?? "note")
+  // The tags are stored as one space-separated column, so a tag that holds a
+  // space would come back as two tags. Such a tag is dropped, the same way
+  // the write path drops it.
+  const tags = Array.isArray(raw.tags)
+    ? raw.tags
+        .filter((tag): tag is string => typeof tag === "string")
+        .map((tag) => tag.trim())
+        .filter((tag) => tag.length > 0 && !/\s/.test(tag))
+    : String(raw.tags ?? "")
+        .split(/\s+/)
+        .filter(Boolean)
+  const now = Math.floor(Date.now() / 1000)
+  const number = (value: unknown, fallback: number): number =>
+    typeof value === "number" && Number.isFinite(value) ? value : fallback
+  const id = String(raw.id ?? "").trim() || randomUUID()
+  const created = number(raw.created_at, now)
+  // The kind sets the floor and the ceiling of a lifetime, and the import
+  // holds to the same rule as the write: a habit does not become a rule for
+  // ten years because a record said so, and a fact does not die in an hour.
+  const floor = KIND_MIN_HOURS[kind] ?? 0
+  const ceiling = KIND_MAX_HOURS[kind]
+  let ttl = number(raw.ttl_hours, TTL_HOURS[tier])
+  ttl = Math.max(ttl, floor)
+  if (ceiling !== undefined) ttl = Math.min(ttl, ceiling)
+  const expires = number(raw.expires_at, created + Math.floor(ttl * 3600))
+  // A habit is the one kind with a ceiling on its life, and the ceiling
+  // holds on the expiry too: a record that says a habit lives for ten years
+  // does not get to make that true.
+  const capped = ceiling === undefined ? expires : Math.min(expires, now + Math.floor(ttl * 3600))
+  // The project id of a record is a hash of a path on the machine it was
+  // written on. On another machine that hash names nothing, so a record
+  // that is not global is filed under the project it is imported into -
+  // otherwise it would land in a scope nobody reads.
+  const scope = String(raw.project_id ?? "") === GLOBAL_SCOPE ? GLOBAL_SCOPE : project_id
+  return {
+    id,
+    tier,
+    kind,
+    title,
+    body,
+    tags,
+    project_id: scope,
+    session_id: String(raw.session_id ?? ""),
+    created_at: created,
+    updated_at: number(raw.updated_at, created),
+    expires_at: capped,
+    ttl_hours: ttl,
+    use_count: number(raw.use_count, 0),
+    last_used: number(raw.last_used, 0),
+    feedback: number(raw.feedback, 0),
+    corrected_at: number(raw.corrected_at, 0),
+    correction: String(raw.correction ?? ""),
   }
 }
 

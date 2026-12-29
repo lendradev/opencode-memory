@@ -18,10 +18,34 @@ function readTier(value: unknown): Tier {
   return TIER_VALUES.includes(value as Tier) ? (value as Tier) : "short"
 }
 
-/** Reads a string list out of an untrusted argument. */
+/**
+ * Reads a string list out of an untrusted argument.
+ *
+ * The tags are stored as one space-separated column, so a tag that holds a
+ * space would come back as two tags. Such a tag is dropped rather than cut
+ * in half: a tag of "the parser" would be filed under "the" and "parser",
+ * and neither is what was meant.
+ */
 function readTags(value: unknown): string[] {
   if (!Array.isArray(value)) return []
-  return value.filter((entry): entry is string => typeof entry === "string").map((entry) => entry.trim()).filter(Boolean)
+  return value
+    .filter((entry): entry is string => typeof entry === "string")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0 && !/\s/.test(entry))
+}
+
+/**
+ * Reads a number out of an untrusted argument.
+ *
+ * The argument comes from the agent, so it can be anything - a string, a
+ * NaN, a negative. A number that is not a number is not a number: it is
+ * replaced by the fallback, so a bad limit gives the default instead of an
+ * empty result that looks like an empty store.
+ */
+function readNumber(value: unknown, fallback: number, min: number, max: number): number {
+  const number = typeof value === "number" ? value : Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.max(min, Math.min(max, Math.floor(number)))
 }
 
 /**
@@ -68,7 +92,7 @@ export function guideTool() {
   return {
     name: "memory_guides",
     description:
-      "Read how to use this memory plugin: when to recall, when to write, which tier and kind to pick, what the ranking rewards, and how feedback changes it. Call it once at the start of a task that depends on what a previous session found out, or whenever the policy is unclear. Topics: 'workflow' (the loop), 'tiers' (tier, kind, TTL), 'scope' (project vs global), 'search' (how recall finds and ranks), 'feedback' (closing the loop), 'bulk' (the bulk tools), 'all' (everything).",
+      "Read how to use this memory plugin: when to recall, when to write, which tier and kind to pick, what the ranking rewards, and how feedback changes it. Call it once at the start of a task that depends on what a previous session found out, or whenever the policy is unclear. Topics: 'workflow' (the loop), 'tiers' (tier, kind, TTL), 'scope' (project vs global), 'search' (how recall finds and ranks), 'feedback' (closing the loop), 'habits' (the standing instructions), 'bulk' (the bulk tools), 'upkeep' (changing, auditing and moving memories), 'all' (everything).",
     input: {
       type: "object",
       properties: {
@@ -107,7 +131,7 @@ export function writeTool(service: Service) {
           enum: ["note", "fact", "lesson", "decision", "procedure", "cache", "habit"],
           description: "What kind of memory it is.",
         },
-        tags: { type: "array", items: { type: "string" }, description: "Words the next search would use." },
+        tags: { type: "array", items: { type: "string" }, description: "Words the next search would use. One word each: a tag holding a space would be filed under two words, so it is dropped." },
         ttl_hours: { type: "number", description: "How long it lives, in hours. Overrides the tier default." },
         scope: {
           type: "string",
@@ -241,12 +265,18 @@ export function recallTool(service: Service) {
   return {
     name: "memory_recall",
     description:
-      "Search the memory for what a previous session found out. Use it when a task depends on something you were told earlier - an API's exact signature, a path that was already searched, the result of an expensive check that does not need to be repeated. The scope is this project plus the global facts. Leave the query out to list the most recent memories instead, which is how you find the id of a memory you want to remove.",
+      "Search the memory for what a previous session found out. Use it when a task depends on something you were told earlier - an API's exact signature, a path that was already searched, the result of an expensive check that does not need to be repeated. The scope is this project plus the global facts. Leave the query out to list the most recent memories instead, which is how you find the id of a memory you want to remove. Narrow it with kind and tag when you want one family of memories: kind 'lesson' for what went wrong before, tag 'api' for everything filed under that word.",
     input: {
       type: "object",
       properties: {
         query: { type: "string", description: "The words to search for. A whole word or two is enough." },
         tier: { type: "string", enum: ["short", "long"], description: "Search one tier only. Omit for both." },
+        kind: {
+          type: "string",
+          enum: ["note", "fact", "lesson", "decision", "procedure", "cache", "habit"],
+          description: "Search one kind only. Omit for all of them.",
+        },
+        tag: { type: "string", description: "Search one tag only, matched as a whole word. Omit for all of them." },
         limit: { type: "number", description: "How many memories to return. Defaults to 5." },
       },
     },
@@ -254,13 +284,23 @@ export function recallTool(service: Service) {
     execute: async (input: unknown) => {
       const args = (input ?? {}) as Record<string, unknown>
       const query = String(args.query ?? "").trim()
-      const limit = args.limit === undefined ? 5 : Math.max(1, Math.min(20, Number(args.limit)))
+      const limit = readNumber(args.limit, 5, 1, 20)
       const tier = args.tier === undefined ? undefined : readTier(args.tier)
-      const items = query
-        ? service.recall(query, { limit, tier }).map((hit) => hit.item)
-        : service.recent({ limit, tier })
+      const kind = args.kind === undefined ? undefined : String(args.kind).trim()
+      const tag = args.tag === undefined ? undefined : String(args.tag).trim()
+      const items =
+        kind || tag
+          ? service.recallFiltered(query, { limit, tier, kind, tag }).map((hit) => hit.item)
+          : query
+            ? service.recall(query, { limit, tier }).map((hit) => hit.item)
+            : service.recent({ limit, tier })
       if (items.length === 0) {
-        return { content: query ? `Nothing in memory for "${query}".` : "The memory is empty." }
+        if (query) return { content: `Nothing in memory for "${query}".` }
+        // A filter that matches nothing is not the same as an empty store:
+        // the store may hold plenty of memories of another kind.
+        if (kind) return { content: `No memory of kind "${kind}"${tag ? ` tagged "${tag}"` : ""}.` }
+        if (tag) return { content: `No memory tagged "${tag}".` }
+        return { content: "The memory is empty." }
       }
       // The id is part of the line, because memory_forget needs it. An agent
       // that cannot get the id cannot remove a wrong memory.
@@ -312,6 +352,237 @@ export function feedbackTool(service: Service) {
 function readOutcome(value: unknown): FeedbackOutcome | undefined {
   const text = String(value ?? "").trim().toLowerCase()
   return text === "useful" || text === "dead_end" || text === "corrected" ? text : undefined
+}
+
+/**
+ * The tool that changes a memory in place.
+ *
+ * A memory that is nearly right is not a memory to throw away and write
+ * again: the new one would get a new id, a new lifetime and no feedback, and
+ * the old one would sit there next to it. This tool keeps the id and fixes
+ * the text.
+ */
+export function updateTool(service: Service) {
+  return {
+    name: "memory_update",
+    description:
+      "Change the text of a memory that is already stored. Use it when a memory is right but says it badly - a wrong detail, a missing line, a body that has grown stale. The id, the lifetime and the feedback of the memory stay as they are, so nothing that was learned about it is lost. Give the id the memory_write or memory_recall returned. To replace a memory that is factually wrong, use memory_write with supersedes instead.",
+    input: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "The id of the memory to change." },
+        title: { type: "string", description: "The new title. Leave it out to keep the current one." },
+        body: { type: "string", description: "The new body. Leave it out to keep the current one." },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "The new tags. Leave it out to keep the current ones.",
+        },
+      },
+      required: ["id"],
+    },
+    options: { codemode: false },
+    execute: async (input: unknown) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      const id = String(args.id ?? "").trim()
+      if (!id) return { content: "memory_update needs an id." }
+      const changes: { title?: string; body?: string; tags?: string[] } = {}
+      const title = String(args.title ?? "").trim()
+      if (title) changes.title = title
+      const body = String(args.body ?? "").trim()
+      if (body) changes.body = body
+      if (Array.isArray(args.tags)) {
+        const tags = readTags(args.tags)
+        if (tags.length > 0) changes.tags = tags
+      }
+      if (changes.title === undefined && changes.body === undefined && changes.tags === undefined) {
+        return { content: "memory_update needs a title, a body, or tags to change." }
+      }
+      if (!service.update(id, changes)) return { content: `No memory with id ${id}.` }
+      return { content: `Updated ${id}.` }
+    },
+  }
+}
+
+/**
+ * The tool that reports the state of the store.
+ *
+ * The counter in the sidebar shows the totals. This tool shows what is
+ * behind them: the memories that ran out, the habits that went stale, the
+ * memories that were demoted. An agent that wants to tidy the store needs
+ * to see that, and the sidebar cannot say it.
+ */
+export function statsTool(service: Service) {
+  return {
+    name: "memory_stats",
+    description:
+      "Report the state of the memory store for this project: how many notes, facts and habits it holds, how many ran out, and how many writes are still queued. Use it before tidying up, or when the store does not hold what the task needs.",
+    input: {
+      type: "object",
+      properties: {},
+    },
+    options: { codemode: false },
+    execute: async () => {
+      const stats = service.stats()
+      const lines = [
+        `- notes: ${stats.short}`,
+        `- facts: ${stats.long}`,
+        `- habits: ${stats.habits}`,
+        `- expired: ${stats.expired}`,
+        `- queued writes: ${stats.queued}`,
+      ]
+      return { content: lines.join("\n") }
+    },
+  }
+}
+
+/**
+ * The tool that hands the memories out as plain data.
+ *
+ * The store is one SQLite file. A file is a poor way to move memories
+ * somewhere else: the schema, the index and the row ids come with it. This
+ * tool hands over plain records instead, so whatever holds the memories next
+ * can read them without knowing SQLite.
+ */
+export function exportTool(service: Service) {
+  return {
+    name: "memory_export",
+    description:
+      "Hand over the memories of this project as JSON. Use it to move the memories to another store, to keep a copy outside the plugin, or to read the whole store at once when a task needs the full picture and no single search will do. The records carry their id, tier, kind, tags, lifetime and feedback, so an import restores them as they are. The store of a big project is a lot of text, so it comes in pages: the result says how many memories there are in all, and the offset walks through them.",
+    input: {
+      type: "object",
+      properties: {
+        tier: { type: "string", enum: ["short", "long"], description: "Export one tier only. Omit for both." },
+        kind: {
+          type: "string",
+          enum: ["note", "fact", "lesson", "decision", "procedure", "cache", "habit"],
+          description: "Export one kind only. Omit for all of them.",
+        },
+        limit: { type: "number", description: "How many records to return. Defaults to 50." },
+        offset: { type: "number", description: "Where to start. Defaults to 0." },
+      },
+    },
+    options: { codemode: false },
+    execute: async (input: unknown) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      const all = service.exportItems()
+      const tier = args.tier === undefined ? undefined : String(args.tier).trim()
+      const kind = args.kind === undefined ? undefined : String(args.kind).trim()
+      const limit = readNumber(args.limit, 50, 1, 500)
+      const offset = readNumber(args.offset, 0, 0, 1_000_000)
+      const filtered = all.filter((item) => (!tier || item.tier === tier) && (!kind || item.kind === kind))
+      if (filtered.length === 0) return { content: "The store is empty." }
+      const page = filtered.slice(offset, offset + limit)
+      const body = JSON.stringify({ version: 1, total: filtered.length, offset, limit, items: page }, null, 2)
+      const header = `${filtered.length} ${filtered.length === 1 ? "memory" : "memories"}, showing ${page.length} from ${offset}.`
+      return { content: `${header}\n${body}` }
+    },
+  }
+}
+
+/**
+ * The tool that takes records in.
+ *
+ * The records come from outside, so they are checked: a record without a
+ * title is not a memory, and one with a broken number is not a timestamp.
+ * Both are counted as skipped rather than written as something empty.
+ */
+export function importTool(service: Service) {
+  return {
+    name: "memory_import",
+    description:
+      "Write memories from JSON into the store. Use it to move memories from another store into this one, or to restore a copy that memory_export made. Give the records as an 'items' array, or as 'text' holding the JSON of an export. A record without a title is skipped and counted, not written as an empty memory, and a record whose id is already in the store is left alone - an import is a restore, and it does not change what is already there.",
+    input: {
+      type: "object",
+      properties: {
+        items: {
+          type: "array",
+          description: "The records to write. Each one takes the same fields as an exported memory.",
+          items: { type: "object" },
+        },
+        text: {
+          type: "string",
+          description: "The JSON text of an export, as a string. Use this when the records are too many to pass as an array.",
+        },
+      },
+    },
+    options: { codemode: false },
+    execute: async (input: unknown) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      let items: unknown[] = []
+      // The records can come as an array or as the text of an export. An
+      // empty array is not a reason to ignore the text: the caller may have
+      // sent both, and the text is the one that holds the records.
+      if (Array.isArray(args.items) && args.items.length > 0) {
+        items = args.items
+      } else {
+        const raw = String(args.text ?? args.json ?? "").trim()
+        if (!raw) {
+          return {
+            content: Array.isArray(args.items)
+              ? "memory_import needs at least one record."
+              : "memory_import needs items, or the JSON text of an export.",
+          }
+        }
+        // The export comes with a header line - how many memories there are
+        // and which page is shown - so the JSON starts at the first brace.
+        const start = raw.indexOf("{")
+        const text = start > 0 ? raw.slice(start) : raw
+        try {
+          const parsed = JSON.parse(text) as unknown
+          items = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray((parsed as { items?: unknown })?.items)
+              ? ((parsed as { items: unknown[] }).items)
+              : []
+        } catch {
+          return { content: "memory_import could not read the JSON." }
+        }
+      }
+      if (items.length === 0) return { content: "memory_import needs at least one record." }
+      const result = service.importItems(items)
+      const lines = [`Wrote ${result.written} ${result.written === 1 ? "memory" : "memories"}.`]
+      if (result.skipped > 0) {
+        const word = result.skipped === 1 ? "record was" : "records were"
+        lines.push(`${result.skipped} ${word} skipped: they were not memories, or they were already in the store.`)
+      }
+      return { content: lines.join("\n") }
+    },
+  }
+}
+
+/**
+ * The tool that reports what is wrong with the store.
+ *
+ * A search finds a memory by its words. An audit asks the other question:
+ * which memories in this store want attention - the ones that were found
+ * wrong and are still served, the habits nothing applies to, the memories
+ * nobody ever used, the ones that say the same thing as another.
+ */
+export function auditTool(service: Service) {
+  return {
+    name: "memory_audit",
+    description:
+      "Report the memories of this project that want attention: the ones that were reported as wrong and are still being served, the habits that nothing applies to any more, the memories nobody has used, and the ones that say the same thing as another. Use it before tidying up a store, or when a memory keeps coming back and you do not know why. The id of each memory is in the output, so a finding can be acted on with memory_forget, memory_update, or a correction.",
+    input: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "How many findings to report. Defaults to 20." },
+      },
+    },
+    options: { codemode: false },
+    execute: async (input: unknown) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      const limit = readNumber(args.limit, 20, 1, 100)
+      const findings = service.audit(limit)
+      if (findings.length === 0) return { content: "Nothing in this store wants attention." }
+      const lines = [`${findings.length} ${findings.length === 1 ? "memory" : "memories"} want attention:`]
+      for (const finding of findings) {
+        lines.push(`- ${finding.item.title} (${finding.reason}) id=${finding.item.id}`)
+      }
+      return { content: lines.join("\n") }
+    },
+  }
 }
 
 /** The tool that removes a memory that is no longer true. */

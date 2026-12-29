@@ -20,6 +20,11 @@ import {
   recallTool,
   writeTool,
   writeBulkTool,
+  updateTool,
+  statsTool,
+  exportTool,
+  importTool,
+  auditTool,
   feedbackTool,
   feedbackBulkTool,
 } from "./tools"
@@ -42,6 +47,11 @@ export const memoryPlugin: Plugin.Plugin = {
       editor.add(writeTool(service) as never)
       editor.add(writeBulkTool(service) as never)
       editor.add(recallTool(service) as never)
+      editor.add(updateTool(service) as never)
+      editor.add(statsTool(service) as never)
+      editor.add(exportTool(service) as never)
+      editor.add(importTool(service) as never)
+      editor.add(auditTool(service) as never)
       editor.add(forgetTool(service) as never)
       editor.add(forgetBulkTool(service) as never)
       editor.add(feedbackTool(service) as never)
