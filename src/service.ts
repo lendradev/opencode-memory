@@ -12,6 +12,7 @@ import { GLOBAL_SCOPE } from "./paths"
 import {
   countByTier,
   findDuplicate,
+  KIND_MAX_HOURS,
   KIND_MIN_HOURS,
   listHabitMemories,
   listForResume,
@@ -42,6 +43,14 @@ export interface WriteInput {
   /** `global` puts the item in every project. Long tier only. */
   scope: "project" | "global"
   session_id: string
+  /**
+   * The id of the memory this one replaces.
+   *
+   * A correction is the same memory with a different body, so the duplicate
+   * check would throw it away. Naming the memory it replaces says "this is
+   * the same fact, corrected", and the old one is marked as corrected.
+   */
+  supersedes?: string
 }
 
 export interface WriteResult {
@@ -49,6 +58,8 @@ export interface WriteResult {
   /** True when an item with the same content already existed. */
   duplicate: boolean
   duplicate_of?: string
+  /** The id of the memory this one replaced, when the write was a correction. */
+  supersedes?: string
 }
 
 /**
@@ -66,6 +77,8 @@ interface Queued {
 export interface BulkFeedbackEntry {
   id: string
   outcome: FeedbackOutcome
+  /** What the right answer was, when the outcome is "corrected". */
+  correction?: string
 }
 
 /** The outcome of one item of a bulk feedback. */
@@ -95,13 +108,19 @@ export interface Service {
   /** Writes several memories at once, in one transaction. */
   writeMany(inputs: readonly WriteInput[]): WriteResult[]
   recall(query: string, options: { tier?: Tier; limit?: number }): Hit[]
+  /** The recall that goes into the prompt: the habits are left out. */
+  recallForPrompt(query: string, options: { tier?: Tier; limit?: number }): Hit[]
   /** The most recent memories, newest first. This is how an agent finds an id. */
   recent(options: { tier?: Tier; limit?: number }): Item[]
   forget(id: string): boolean
   /** Removes several memories at once, in one transaction. */
   forgetMany(ids: readonly string[]): number
   /** The outcome of a memory that was used: useful, dead end, or corrected. */
-  feedback(id: string, outcome: FeedbackOutcome): { feedback: number; expires_at: number } | undefined
+  feedback(
+    id: string,
+    outcome: FeedbackOutcome,
+    correction?: string,
+  ): { feedback: number; expires_at: number } | undefined
   /** Reports the outcome of several memories at once, in one transaction. */
   feedbackMany(entries: readonly BulkFeedbackEntry[]): BulkFeedbackResult[]
   /** The digest of the memories worth injecting into a prompt. */
@@ -177,13 +196,28 @@ export function createService(project_id: string, path: string): Service {
     // Knowledge lives longer than a note, whatever tier it was filed under:
     // a week at the very least, so a week of not working does not lose it.
     const floor = KIND_MIN_HOURS[input.kind] ?? 0
-    const ttl = Math.max(
+    // A habit is the other way round: it has a ceiling, so a habit written
+    // into the long tier does not become a standing rule for ten years.
+    const ceiling = KIND_MAX_HOURS[input.kind]
+    let ttl = Math.max(
       input.ttl_hours && input.ttl_hours > 0 ? input.ttl_hours : tierHours,
       floor,
     )
+    if (ceiling !== undefined) ttl = Math.min(ttl, ceiling)
     const tokens = tokenize(`${input.title} ${input.body}`)
-    const duplicate = findDuplicate(store, { title: input.title, body: input.body }, { project_id: scope, now })
-    if (duplicate) return { id: duplicate.id, duplicate: true, duplicate_of: duplicate.id }
+    // A correction names the memory it replaces. That memory is the same fact
+    // with a different body, so the duplicate check would throw the
+    // correction away - and a memory that cannot be corrected is a memory
+    // that stays wrong. Naming it says "same fact, new body", so the check
+    // is skipped and the old memory is marked as corrected.
+    const supersedes = input.supersedes?.trim() || undefined
+    if (supersedes) {
+      const old = store.db.query("SELECT id FROM items WHERE id = ?").get(supersedes) as { id: string } | null
+      if (!old) return { id: supersedes, duplicate: true, duplicate_of: supersedes }
+    } else {
+      const duplicate = findDuplicate(store, { title: input.title, body: input.body }, { project_id: scope, now })
+      if (duplicate) return { id: duplicate.id, duplicate: true, duplicate_of: duplicate.id }
+    }
     // A queued item is not in the file yet, so the duplicate check cannot see
     // it. Two writes of the same memory in one flush window would both land.
     for (const entry of queue) {
@@ -208,8 +242,11 @@ export function createService(project_id: string, path: string): Service {
     queue.push({ item, tokens })
     if (queue.length >= FLUSH_THRESHOLD) flush()
     else schedule()
+    // The memory that was corrected is demoted and shortened, and the text of
+    // the correction is kept on it. The new memory takes the place.
+    if (supersedes) recordFeedback(store, supersedes, "corrected", now, input.body)
     digestCache = undefined
-    return { id: item.id, duplicate: false }
+    return { id: item.id, duplicate: false, supersedes }
   }
 
   /**
@@ -248,6 +285,27 @@ export function createService(project_id: string, path: string): Service {
     return hits
   }
 
+  /**
+   * The recall that goes into the prompt.
+   *
+   * The habits are left out: they are injected on their own, at the top of
+   * the prompt, and serving them here as well would pay for the same words
+   * twice on every request.
+   */
+  const recallForPrompt = (query: string, options: { tier?: Tier; limit?: number } = {}): Hit[] => {
+    flush()
+    const now = Math.floor(Date.now() / 1000)
+    const tiers = options.tier ? [options.tier] : (["short", "long"] as const)
+    const hits = search(store, query, {
+      project_id,
+      tiers: [...tiers],
+      limit: options.limit ?? 5,
+      now,
+      excludeKinds: ["habit"],
+    })
+    for (const hit of hits) touch(store, hit.item.id, now, hit.item.ttl_hours)
+    return hits
+  }
   const recent = (options: { tier?: Tier; limit?: number } = {}): Item[] => {
     flush()
     const now = Math.floor(Date.now() / 1000)
@@ -278,7 +336,7 @@ export function createService(project_id: string, path: string): Service {
     if (digestCache && digestCache.key === key && now - digestCache.at < DIGEST_TTL_MS) {
       return { text: digestCache.text, hits: digestCache.hits }
     }
-    const hits = recall(query, { limit })
+    const hits = recallForPrompt(query, { limit })
     const text = format(hits)
     digestCache = { key, text, hits, at: now }
     return { text, hits }
@@ -334,8 +392,12 @@ export function createService(project_id: string, path: string): Service {
     return removed
   }
 
-  const feedback = (id: string, outcome: FeedbackOutcome): { feedback: number; expires_at: number } | undefined => {
-    const result = recordFeedback(store, id, outcome, Math.floor(Date.now() / 1000))
+  const feedback = (
+    id: string,
+    outcome: FeedbackOutcome,
+    correction?: string,
+  ): { feedback: number; expires_at: number } | undefined => {
+    const result = recordFeedback(store, id, outcome, Math.floor(Date.now() / 1000), correction)
     if (result) digestCache = undefined
     return result
   }
@@ -353,7 +415,7 @@ export function createService(project_id: string, path: string): Service {
     // failure in the middle does not leave half of them applied.
     store.db.transaction(() => {
       for (const entry of entries) {
-        const result = recordFeedback(store, entry.id, entry.outcome, now)
+        const result = recordFeedback(store, entry.id, entry.outcome, now, entry.correction)
         if (!result) {
           results.push({ id: entry.id, ok: false })
           continue
@@ -390,15 +452,23 @@ export function createService(project_id: string, path: string): Service {
     // The others hold for the tasks that name them, and they come after.
     const always: Habit[] = []
     const conditional: Habit[] = []
+    // A habit that rides along is a habit that was used, so it gets more
+    // life. A habit nobody applies is stale, and a stale habit with
+    // authority is worse than no habit.
+    const used: Array<{ id: string; ttl_hours: number }> = []
     for (const memory of listHabitMemories(store, { project_id, now })) {
       const tags = memory.keywords.map((keyword) => keyword.toLowerCase())
-      const habit: Habit = { id: "", title: memory.title, body: memory.body }
+      const habit: Habit = { id: memory.id, title: memory.title, body: memory.body }
       if (tags.includes(ALWAYS_TAG)) {
         always.push(habit)
+        used.push({ id: memory.id, ttl_hours: memory.ttl_hours })
         continue
       }
       const applies = empty || (tags.length > 0 ? tags.some((keyword) => text.includes(keyword)) : light)
-      if (applies) conditional.push(habit)
+      if (applies) {
+        conditional.push(habit)
+        used.push({ id: memory.id, ttl_hours: memory.ttl_hours })
+      }
     }
     const picked = [...always, ...conditional].slice(0, max)
     if (picked.length < max) {
@@ -408,6 +478,12 @@ export function createService(project_id: string, path: string): Service {
         ? BUILTIN_HABITS.slice(0, max - picked.length)
         : pickHabits(query, { light, limit: max - picked.length })
       for (const habit of builtins) picked.push(habit)
+    }
+    // Only the habits that were picked get more life. A habit that was left
+    // out did not ride along, so it was not used.
+    const pickedIds = new Set(picked.map((habit) => habit.id).filter(Boolean))
+    for (const entry of used) {
+      if (pickedIds.has(entry.id)) touch(store, entry.id, now, entry.ttl_hours)
     }
     return picked
   }
@@ -423,6 +499,7 @@ export function createService(project_id: string, path: string): Service {
     write,
     writeMany,
     recall,
+    recallForPrompt,
     recent,
     forget,
     forgetMany,

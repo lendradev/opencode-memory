@@ -64,12 +64,17 @@ used is what keeps it alive. A memory nobody uses runs out and is pruned.
 | decision | a decision and its reason | 7 days |
 | procedure | steps that can be repeated | 7 days |
 | cache | the result of an expensive check | 7 days |
-| habit | a standing instruction about how to work | 7 days |
+| habit | a standing instruction about how to work | 7 days, and no more |
 
 The final TTL is max(ttl_hours, kind floor, tier default). A "short" memory
 of kind "fact" lives 7 days, not 12 hours; a "long" memory of kind "note"
 lives 10 years. \`ttl_hours\` overrides the tier default but never the kind
-floor.`,
+floor.
+
+A habit is the one kind with a ceiling: a way of working that lives for ten
+years is a rule nobody re-checks, so a habit lives a week. It keeps that
+week by being used - a habit that rides along with a task gets its life
+pushed out, one like every other memory.`,
 
   scope: `## Memory: scope
 
@@ -128,9 +133,14 @@ after a change, but it must not keep its old place in the ranking while
 that is unproven.
 
 When you report "corrected", give the correction field: what the right
-answer was. The store keeps the demotion and the shortened life, but not the
-text of the correction - so the correction belongs in the memory itself,
-written as a new "fact" that replaces the wrong one.
+answer was. The store keeps it on the memory, so a later session that
+meets the same wrong memory can read what it should have said.
+
+To put the right answer in place, write a new memory with the
+\`supersedes\` field set to the id of the wrong one. The new memory is
+written even though it says the same thing - that is what supersedes is
+for - and the old one is marked as corrected with the new body as its
+correction. The id of the wrong memory comes from memory_recall.
 
 If you use several memories in one piece of work, use memory_feedback_bulk:
 one call, one transaction.`,

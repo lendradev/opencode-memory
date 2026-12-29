@@ -32,6 +32,8 @@ export interface Item {
   feedback: number
   /** When the memory was last corrected, as epoch seconds. */
   corrected_at: number
+  /** What the right answer was, when the memory was corrected. */
+  correction: string
 }
 
 export interface Hit {
@@ -72,6 +74,17 @@ export const KIND_MIN_HOURS: Record<string, number> = {
   // A habit is a way of working, so it outlives a note - but not by much. A
   // standing instruction that lives for a year is a stale instruction with
   // authority, so a habit is given a week and then has to be earned again.
+  habit: 24 * 7,
+}
+
+/**
+ * The ceiling for a kind of memory, in hours.
+ *
+ * A habit is a way of working, and a way of working that lives for ten
+ * years is a rule nobody re-checks. It gets a week: it lives that long
+ * because it is used, and it has to be earned again after that.
+ */
+export const KIND_MAX_HOURS: Record<string, number> = {
   habit: 24 * 7,
 }
 
@@ -208,12 +221,22 @@ export function search(
     readonly limit: number
     readonly now: number
     readonly includeExpired?: boolean
+    /**
+     * The kinds to leave out.
+     *
+     * A habit is injected on its own, at the top of the prompt. Serving it
+     * again in the digest pays for the same words twice on every request.
+     */
+    readonly excludeKinds?: readonly string[]
   },
 ): Hit[] {
   const terms = queryTerms(query)
   if (terms.length === 0) return []
   const tierFilter = options.tiers.map(() => "?").join(",")
   const expiryClause = options.includeExpired ? "" : "AND i.expires_at > ?"
+  const kindFilter = options.excludeKinds?.length
+    ? `AND i.kind NOT IN (${options.excludeKinds.map(() => "?").join(",")})`
+    : ""
   const args = [
     TITLE_WEIGHT,
     BODY_WEIGHT,
@@ -222,11 +245,12 @@ export function search(
     options.project_id,
     ...options.tiers,
     ...(options.includeExpired ? [] : [options.now]),
+    ...(options.excludeKinds ?? []),
   ]
   const rows = store.db
     .query(
       `SELECT i.id, i.tier, i.kind, i.title, i.body, i.tags, i.project_id, i.session_id,
-              i.created_at, i.updated_at, i.expires_at, i.ttl_hours, i.use_count, i.last_used, i.feedback, i.corrected_at,
+              i.created_at, i.updated_at, i.expires_at, i.ttl_hours, i.use_count, i.last_used, i.feedback, i.corrected_at, i.correction,
               bm25(items_fts, ?, ?, ?) AS rank
          FROM items_fts
          JOIN items i ON i.rowid = items_fts.rowid
@@ -234,6 +258,7 @@ export function search(
           AND (i.project_id = ? OR i.project_id = 'global')
           AND i.tier IN (${tierFilter})
           ${expiryClause}
+          ${kindFilter}
         ORDER BY rank
         LIMIT 100`,
     )
@@ -267,20 +292,25 @@ function substringHits(
     readonly limit: number
     readonly now: number
     readonly includeExpired?: boolean
+    readonly excludeKinds?: readonly string[]
   },
 ): Hit[] {
   const longTerms = terms.filter((term) => term.length >= 3)
   if (longTerms.length === 0) return []
   const tierFilter = options.tiers.map(() => "?").join(",")
   const expiryClause = options.includeExpired ? "" : "AND expires_at > ?"
+  const kindFilter = options.excludeKinds?.length
+    ? `AND kind NOT IN (${options.excludeKinds.map(() => "?").join(",")})`
+    : ""
   const rows = store.db
     .query(
       `SELECT id, tier, kind, title, body, tags, project_id, session_id,
-              created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at
+              created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at, correction
          FROM items
         WHERE (project_id = ? OR project_id = 'global')
           AND tier IN (${tierFilter})
           ${expiryClause}
+          ${kindFilter}
           AND (${longTerms.map(() => "(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')").join(" OR ")})
         ORDER BY updated_at DESC
         LIMIT 200`,
@@ -289,6 +319,7 @@ function substringHits(
       options.project_id,
       ...options.tiers,
       ...(options.includeExpired ? [] : [options.now]),
+      ...(options.excludeKinds ?? []),
       ...longTerms.flatMap((term) => {
         const pattern = `%${likeEscape(term)}%`
         return [pattern, pattern]
@@ -326,6 +357,7 @@ function toHit(row: Record<string, unknown>, now: number): Hit {
     last_used: Number(row.last_used),
     feedback: Number(row.feedback ?? 0),
     corrected_at: Number(row.corrected_at ?? 0),
+    correction: String(row.correction ?? ""),
   }
   // bm25 is negative, and the more negative it is the better the match.
   return { item, relevance: -Number(row.rank ?? 0), score: 0 }
@@ -411,10 +443,10 @@ export function countByTier(
 export function listHabitMemories(
   store: Store,
   options: { readonly project_id: string; readonly now: number },
-): Array<{ title: string; body: string; keywords: string[] }> {
+): Array<{ id: string; title: string; body: string; keywords: string[]; ttl_hours: number }> {
   const rows = store.db
     .query(
-      `SELECT title, body, tags
+      `SELECT id, title, body, tags, ttl_hours
          FROM items
         WHERE kind = 'habit'
           AND (project_id = ? OR project_id = 'global')
@@ -422,9 +454,11 @@ export function listHabitMemories(
     )
     .all(options.project_id, options.now) as Array<Record<string, unknown>>
   return rows.map((row) => ({
+    id: String(row.id),
     title: String(row.title),
     body: cut(String(row.body ?? ""), HABIT_BODY_LIMIT),
     keywords: String(row.tags ?? "").split(/\s+/).filter(Boolean),
+    ttl_hours: Number(row.ttl_hours ?? 24),
   }))
 }
 
@@ -454,7 +488,7 @@ export function findDuplicate(
   const scopeClause = options.project_id === GLOBAL_SCOPE ? "project_id = 'global'" : "(project_id = ? OR project_id = 'global')"
   const rows = store.db
     .query(
-      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at
+      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at, correction
          FROM items
         WHERE ${scopeClause} AND expires_at > ?`,
     )
@@ -500,7 +534,7 @@ export function listRecent(
   const tierFilter = options.tiers.map(() => "?").join(",")
   const rows = store.db
     .query(
-      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at
+      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at, correction
          FROM items
         WHERE (project_id = ? OR project_id = 'global')
           AND expires_at > ?
@@ -569,7 +603,7 @@ function scopedRows(
   if (limit <= 0) return []
   const rows = store.db
     .query(
-      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at
+      `SELECT id, tier, kind, title, body, tags, project_id, session_id, created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at, correction
          FROM items
         WHERE (project_id = ? OR project_id = 'global')
           AND expires_at > ?
@@ -602,12 +636,18 @@ export const FEEDBACK_WEIGHT: Record<FeedbackOutcome, number> = {
  *
  * A corrected memory is demoted and its life is shortened: a memory that
  * turned out to be wrong should not sit in the ranking for another year.
+ *
+ * The text of a correction is kept on the memory. The agent that found the
+ * memory wrong said what the right answer was, and that sentence is worth
+ * more than the demotion: a later session that meets the same wrong memory
+ * can read what it should have said.
  */
 export function recordFeedback(
   store: Store,
   id: string,
   outcome: FeedbackOutcome,
   now: number,
+  correction?: string,
 ): { feedback: number; expires_at: number } | undefined {
   const row = store.db.query("SELECT feedback, corrected_at, expires_at, ttl_hours FROM items WHERE id = ?").get(id) as
     | { feedback: number; corrected_at: number; expires_at: number; ttl_hours: number }
@@ -619,9 +659,12 @@ export function recordFeedback(
   // after a change, but it must not keep its old place in the ranking.
   const ttl = outcome === "corrected" ? 24 * 7 : Number(row.ttl_hours ?? 24)
   const expires = outcome === "corrected" ? now + ttl * 3600 : Number(row.expires_at)
+  const text = correction?.trim() ?? ""
   store.db
-    .query("UPDATE items SET feedback = ?, corrected_at = ?, expires_at = ?, ttl_hours = ? WHERE id = ?")
-    .run(feedback, corrected, expires, ttl, id)
+    .query(
+      "UPDATE items SET feedback = ?, corrected_at = ?, expires_at = ?, ttl_hours = ?, correction = CASE WHEN ? = '' THEN correction ELSE ? END WHERE id = ?",
+    )
+    .run(feedback, corrected, expires, ttl, text, text, id)
   return { feedback, expires_at: expires }
 }
 

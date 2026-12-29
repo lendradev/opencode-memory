@@ -172,7 +172,9 @@ budget of characters decides how many fit - there is no count for its own
 sake - and a habit that says the same thing as one that is already there is
 dropped. Write your own as a memory of kind `habit`, and its tags decide
 which tasks it rides along with. The tag `always` makes it ride along with
-every task, and it comes first.
+every task, and it comes first. A habit lives a week, kept alive by being
+used, and it is not served in the memory digest - the habit block is the
+only place it appears.
 
 ## Picking up where you left off
 

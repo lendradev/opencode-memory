@@ -135,9 +135,13 @@ sequenceDiagram
         P-->>A: "Stored as <id>"
     end
 
-    A->>P: memory_feedback(id, "corrected")
-    P->>D: feedback -3, TTL cut to 7 days
+    A->>P: memory_feedback(id, "corrected", correction)
+    P->>D: feedback -3, TTL cut to 7 days, correction text kept
     P-->>A: "Recorded corrected on <id>"
+
+    A->>P: memory_write(..., supersedes: id)
+    P->>D: duplicate check skipped, old memory marked corrected
+    P-->>A: "Stored as <new id>. It replaces <id>"
 ```
 
 ### The three tiers of data
@@ -164,12 +168,17 @@ produced it:
 | `decision` | A decision and the reason behind it | 7 days |
 | `procedure` | Steps that can be repeated | 7 days |
 | `cache` | Result of an expensive check (an OSV scan, say) | 7 days |
-| `habit` | A standing instruction about how to work | 7 days |
+| `habit` | A standing instruction about how to work | 7 days, and no more |
 
 The final TTL is `max(ttl_hours, kind floor, tier default)`. A `short`
 memory of kind `fact` lives 7 days, not 12 hours. A `long` memory of kind
 `note` lives 10 years. `ttl_hours` overrides the tier default but never the
 kind floor.
+
+A habit is the one kind with a ceiling as well. A way of working that lives
+for ten years is a rule nobody re-checks, so a habit lives a week - and it
+keeps that week by being used: a habit that rides along with a task gets its
+life pushed out, like every other memory.
 
 ## 5. Scope: so nothing lands on the wrong project
 
@@ -316,9 +325,30 @@ Stores one memory.
 | `tags` | no | Words the next search would use |
 | `ttl_hours` | no | Overrides the TTL; the kind floor still applies |
 | `scope` | no | `project` (default) or `global` (long tier only) |
+| `supersedes` | no | The id of the memory this one replaces |
 
 If a memory with the same content already exists, the tool returns
 `Already remembered as <id>. Nothing was written twice.` - no duplicates.
+
+**`supersedes` is how a memory is corrected.** A correction says the same
+thing as the memory it replaces, so the duplicate check would throw it away.
+Naming the memory it replaces says "same fact, new body": the new one is
+written, and the old one is marked as corrected with the new body as its
+correction.
+
+```json
+{
+  "title": "Midtrans API versioning lives in the URL path",
+  "body": "Snap is /snap/v2/transactions, not /snap/v1.",
+  "tier": "long",
+  "kind": "fact",
+  "supersedes": "8f3a..."
+}
+```
+
+Returns `Stored as <new id> in the long tier. It replaces 8f3a..., which is
+now marked as corrected.` The id of the wrong memory comes from
+`memory_recall`.
 
 ### `memory_recall`
 
@@ -386,9 +416,12 @@ its demotion counts, because the world may have moved on and the memory may
 be right again. The 7-day TTL makes sure a corrected memory does not expire
 on the spot - and does not keep its old place for a year either.
 
-**The `correction` field is not stored.** The store keeps the demotion and
-the shortened life, not the text. If the right answer matters, write it as
-a new memory (`kind: "fact"`) - that is what the next session reads.
+**The `correction` field is stored on the memory.** A later session that
+meets the same wrong memory can read what it should have said, without
+having to rediscover it. A later correction replaces the earlier text.
+
+To put the right answer in place rather than only demoting the wrong one,
+write a new memory with `supersedes` set to the id of the wrong memory.
 
 ### `memory_forget`
 
@@ -488,8 +521,13 @@ Every request to the model gets two blocks in the system prompt.
 - Git workflow: Work on a branch, commit with a semantic message, and never push without being asked.
 ```
 
-The `## Habits` block appears only when a habit fits. At most three lines,
-600 characters in total.
+The `## Habits` block appears only when a habit fits. The budget of 600
+characters decides how many fit - there is no count for its own sake - and a
+habit that says the same thing as one that is already there is dropped.
+
+A habit is not served in the memory digest below. The habit block is the
+only place it appears, so the same words are never paid for twice on one
+request.
 
 Then the **memory** block. It always carries the instruction, even when the
 store is empty - an agent that never sees the store never looks in it:
@@ -583,8 +621,12 @@ Practical rules for an agent:
 4. **Feedback** when a memory turned out useful (`useful`), led nowhere
    (`dead_end`), or was wrong (`corrected`). A wrong memory is worse than
    no memory - report it, do not leave it.
-5. **Forget** when a memory no longer applies at all.
-6. **Bulk** when more than one memory changes: `memory_write_bulk`,
+5. **Correct** when a memory was wrong and the right answer is known: report
+   `corrected` with the correction, then write the right answer with
+   `supersedes` set to the id of the wrong one. The wrong memory is marked
+   as corrected and the right one takes its place.
+6. **Forget** when a memory no longer applies at all.
+7. **Bulk** when more than one memory changes: `memory_write_bulk`,
    `memory_forget_bulk`, `memory_feedback_bulk`. One call, one transaction -
    cheaper than the single tool called over and over.
 
@@ -622,6 +664,7 @@ const tools = [
       tags: "string[]",
       ttl_hours: "number",
       scope: '"project" | "global"',
+      supersedes: "uuid",
     },
     // -> "Stored as <uuid> in the <tier> tier."
   },
@@ -640,7 +683,7 @@ const tools = [
   },
   {
     name: "memory_write_bulk",
-    input: { items: "Array<{ title, body, tier, kind, tags, ttl_hours, scope }>" },
+    input: { items: "Array<{ title, body, tier, kind, tags, ttl_hours, scope, supersedes }>" },
     // -> "Stored 2 memories in one transaction.\n- <uuid>\n- <uuid>"
   },
   {

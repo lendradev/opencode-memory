@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS items (
   use_count   INTEGER NOT NULL DEFAULT 0,
   last_used   INTEGER NOT NULL DEFAULT 0,
   feedback    INTEGER NOT NULL DEFAULT 0,
-  corrected_at INTEGER NOT NULL DEFAULT 0
+  corrected_at INTEGER NOT NULL DEFAULT 0,
+  correction  TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS items_scope ON items(project_id, tier, expires_at);
@@ -85,6 +86,13 @@ function migrate(db: Database): void {
   if (!columns.has("corrected_at")) {
     db.exec("ALTER TABLE items ADD COLUMN corrected_at INTEGER NOT NULL DEFAULT 0")
     changed = true
+  }
+  // The text of a correction. Without it the agent that reported a memory as
+  // wrong had to say what the right answer was in its own words, and those
+  // words died with the session. The store keeps them, so a later session can
+  // read what the memory should have said.
+  if (!columns.has("correction")) {
+    db.exec("ALTER TABLE items ADD COLUMN correction TEXT NOT NULL DEFAULT ''")
   }
   // A file that needed a column is a file written by an older version. Its
   // rows were written before the triggers existed, so the search index has

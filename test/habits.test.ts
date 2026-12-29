@@ -391,3 +391,136 @@ describe("the habit tool", () => {
     service.close()
   })
 })
+
+describe("the life of a habit", () => {
+  test("a habit lives a week, not ten years", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    const written = service.write({
+      title: "Never commit the lock file",
+      body: "The lock file is generated.",
+      tier: "long",
+      kind: "habit",
+      tags: ["always"],
+      scope: "project",
+      session_id: "s1",
+    })
+    service.flush()
+    const row = service.store.db.query("SELECT expires_at, created_at, ttl_hours FROM items WHERE id = ?").get(written.id) as {
+      expires_at: number
+      created_at: number
+      ttl_hours: number
+    }
+    expect(row.ttl_hours).toBe(24 * 7)
+    expect(row.expires_at - row.created_at).toBe(24 * 7 * 3600)
+    service.close()
+  })
+
+  test("a habit that rides along is given more life", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    const written = service.write({
+      title: "Never commit the lock file",
+      body: "The lock file is generated.",
+      tier: "long",
+      kind: "habit",
+      tags: ["always"],
+      scope: "project",
+      session_id: "s1",
+    })
+    service.flush()
+    // The habit expires a week from now. The clock is pushed back so the
+    // difference is visible.
+    service.store.db.query("UPDATE items SET expires_at = expires_at - 86400 WHERE id = ?").run(written.id)
+    const before = service.store.db.query("SELECT expires_at FROM items WHERE id = ?").get(written.id) as {
+      expires_at: number
+    }
+    service.habits("implement the parser")
+    const after = service.store.db.query("SELECT expires_at, use_count FROM items WHERE id = ?").get(written.id) as {
+      expires_at: number
+      use_count: number
+    }
+    expect(after.expires_at).toBeGreaterThan(before.expires_at)
+    expect(after.use_count).toBe(1)
+    service.close()
+  })
+
+  test("a habit that did not ride along is not given more life", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    const written = service.write({
+      title: "Run the OSV gate first",
+      body: "Never install before the OSV scan passes.",
+      tier: "long",
+      kind: "habit",
+      tags: ["osv"],
+      scope: "project",
+      session_id: "s1",
+    })
+    service.flush()
+    const before = service.store.db.query("SELECT expires_at FROM items WHERE id = ?").get(written.id) as {
+      expires_at: number
+    }
+    service.habits("implement the parser")
+    const after = service.store.db.query("SELECT expires_at, use_count FROM items WHERE id = ?").get(written.id) as {
+      expires_at: number
+      use_count: number
+    }
+    expect(after.expires_at).toBe(before.expires_at)
+    expect(after.use_count).toBe(0)
+    service.close()
+  })
+})
+
+describe("the habit and the digest", () => {
+  test("a habit is not served in the digest", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      {
+        title: "Never commit the lock file",
+        body: "The lock file is generated.",
+        tier: "long",
+        kind: "habit",
+        tags: ["always"],
+        scope: "project",
+        session_id: "s1",
+      },
+      {
+        title: "a fact about the lock file",
+        body: "the lock file is written by the package manager",
+        tier: "long",
+        kind: "fact",
+        tags: [],
+        scope: "project",
+        session_id: "s1",
+      },
+    ])
+    const digest = service.digest("lock file", 6)
+    // The habit is injected on its own, at the top of the prompt. Serving it
+    // here as well pays for the same words twice on every request.
+    expect(digest).not.toContain("The lock file is generated.")
+    expect(digest).toContain("the lock file is written by the package manager")
+    service.close()
+  })
+
+  test("a habit is still findable by an agent that asks for it", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      {
+        title: "Never commit the lock file",
+        body: "The lock file is generated.",
+        tier: "long",
+        kind: "habit",
+        tags: ["always"],
+        scope: "project",
+        session_id: "s1",
+      },
+    ])
+    const hits = service.recall("lock file", { limit: 5 })
+    expect(hits.length).toBe(1)
+    expect(hits[0].item.kind).toBe("habit")
+    service.close()
+  })
+})

@@ -114,6 +114,11 @@ export function writeTool(service: Service) {
           enum: ["project", "global"],
           description: "'global' only works with tier 'long': the memory is then served to every project.",
         },
+        supersedes: {
+          type: "string",
+          description:
+            "The id of the memory this one replaces. Use it to correct a memory: the new one is written even though it says the same thing, and the old one is marked as corrected with this body as its correction.",
+        },
       },
       required: ["title", "body"],
     },
@@ -125,6 +130,11 @@ export function writeTool(service: Service) {
       const result = service.write(request)
       if (result.duplicate) {
         return { content: `Already remembered as ${result.duplicate_of}. Nothing was written twice.` }
+      }
+      if (result.supersedes) {
+        return {
+          content: `Stored as ${result.id} in the ${request.tier} tier. It replaces ${result.supersedes}, which is now marked as corrected.`,
+        }
       }
       return { content: `Stored as ${result.id} in the ${request.tier} tier.` }
     },
@@ -151,6 +161,8 @@ function readWriteInput(args: Record<string, unknown>, sessionID: string): Write
     session_id: sessionID,
   }
   if (args.ttl_hours !== undefined) request.ttl_hours = Number(args.ttl_hours)
+  const supersedes = String(args.supersedes ?? "").trim()
+  if (supersedes) request.supersedes = supersedes
   return request
 }
 
@@ -188,6 +200,10 @@ export function writeBulkTool(service: Service) {
                 type: "string",
                 enum: ["project", "global"],
                 description: "'global' only works with tier 'long': the memory is then served to every project.",
+              },
+              supersedes: {
+                type: "string",
+                description: "The id of the memory this one replaces. Use it to correct a memory.",
               },
             },
             required: ["title", "body"],
@@ -283,9 +299,9 @@ export function feedbackTool(service: Service) {
       if (!id) return { content: "memory_feedback needs an id." }
       const outcome = readOutcome(args.outcome)
       if (!outcome) return { content: `memory_feedback needs an outcome: useful, dead_end or corrected.` }
-      const result = service.feedback(id, outcome)
-      if (!result) return { content: `No memory with id ${id}.` }
       const correction = String(args.correction ?? "").trim()
+      const result = service.feedback(id, outcome, correction)
+      if (!result) return { content: `No memory with id ${id}.` }
       const suffix = correction ? ` Correction noted: ${correction}` : ""
       return { content: `Recorded ${outcome} on ${id}. Its net feedback is now ${result.feedback}.${suffix}` }
     },
@@ -397,12 +413,15 @@ export function feedbackBulkTool(service: Service) {
       const args = (input ?? {}) as Record<string, unknown>
       const items = Array.isArray(args.items) ? args.items : []
       if (items.length === 0) return { content: "memory_feedback_bulk needs at least one item." }
-      const entries: { id: string; outcome: FeedbackOutcome }[] = []
+      const entries: { id: string; outcome: FeedbackOutcome; correction?: string }[] = []
       for (const entry of items) {
         const args2 = (entry ?? {}) as Record<string, unknown>
         const id = String(args2.id ?? "").trim()
         const outcome = readOutcome(args2.outcome)
-        if (id && outcome) entries.push({ id, outcome })
+        if (id && outcome) {
+          const correction = String(args2.correction ?? "").trim()
+          entries.push(correction ? { id, outcome, correction } : { id, outcome })
+        }
       }
       if (entries.length === 0) {
         return { content: "memory_feedback_bulk needs items with an id and an outcome." }
