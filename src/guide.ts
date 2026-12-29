@@ -158,7 +158,8 @@ You can write a habit yourself: a memory of kind "habit" whose body is the
 instruction and whose tags are the words that make it apply. The tag
 "always" makes it apply to every task. A habit body is cut to 240
 characters, and it lives for a week unless it keeps being used - a standing
-instruction that lives for a year is a stale instruction with authority.
+instruction that outlives its own week is a stale instruction with
+authority.
 
 Read the habits of a task with memory_habit.`,
 
