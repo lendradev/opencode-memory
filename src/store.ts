@@ -373,20 +373,26 @@ export function feedbackWeight(feedback: number, correctedAt: number, now: numbe
  *
  * The TUI half reads this, so it opens the file read-only.
  */
-export function countByTier(store: Store, project_id: string, now: number): { short: number; long: number; expired: number } {
+export function countByTier(
+  store: Store,
+  project_id: string,
+  now: number,
+): { short: number; long: number; habits: number; expired: number } {
   const row = store.db
     .query(
       `SELECT
-         sum(CASE WHEN tier = 'short' AND expires_at > ? THEN 1 ELSE 0 END) AS short_count,
-         sum(CASE WHEN tier = 'long'  AND expires_at > ? THEN 1 ELSE 0 END) AS long_count,
+         sum(CASE WHEN tier = 'short' AND kind != 'habit' AND expires_at > ? THEN 1 ELSE 0 END) AS short_count,
+         sum(CASE WHEN tier = 'long'  AND kind != 'habit' AND expires_at > ? THEN 1 ELSE 0 END) AS long_count,
+         sum(CASE WHEN kind = 'habit' AND expires_at > ? THEN 1 ELSE 0 END) AS habit_count,
          sum(CASE WHEN expires_at <= ? THEN 1 ELSE 0 END) AS expired_count
        FROM items
        WHERE project_id = ? OR project_id = 'global'`,
     )
-    .get(now, now, now, project_id) as Record<string, number | null> | null
+    .get(now, now, now, now, project_id) as Record<string, number | null> | null
   return {
     short: Number(row?.short_count ?? 0),
     long: Number(row?.long_count ?? 0),
+    habits: Number(row?.habit_count ?? 0),
     expired: Number(row?.expired_count ?? 0),
   }
 }

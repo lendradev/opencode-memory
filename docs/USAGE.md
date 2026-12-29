@@ -504,12 +504,18 @@ is what a compaction can leave behind - still gets them.
 One line in the sidebar footer:
 
 ```
-🧠 12 mem · 3 note · 84K
+🧠 12 mem · 3 note · 2 habit · 84K
 ```
 
-`mem` = long tier items that have not expired, `note` = short tier, the
-last number = the size of the file. The panel is read-only: it opens the
-same file without writing, so it cannot lock the server's writes.
+`mem` = long tier items that have not expired, `note` = short tier, `habit`
+= the standing instructions this project asked for, the last number = the
+size of the file. The habits are counted apart from the memories: a habit is
+a way of working, a fact is a thing that was learned, and mixing them would
+make the counter lie about what is remembered. The `habit` part only appears
+when there are any.
+
+The panel is read-only: it opens the same file without writing, so it cannot
+lock the server's writes.
 
 ## 9. When to recall, when to write
 

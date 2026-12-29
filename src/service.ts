@@ -112,7 +112,7 @@ export interface Service {
   resume(projectName: string, limit?: number, exclude?: readonly string[]): string
   /** The habits that ride along with a task. */
   habits(query: string, limit?: number): Habit[]
-  stats(): { short: number; long: number; expired: number; queued: number }
+  stats(): { short: number; long: number; habits: number; expired: number; queued: number }
   flush(): void
   close(): void
 }

@@ -150,7 +150,7 @@ block comes back then, along with the habits and the memory instruction.
 
 ```bash
 bun install
-bun test          # 95 tests
+bun test          # 98 tests
 bun run typecheck # tsc --noEmit
 ```
 

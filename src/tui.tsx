@@ -18,7 +18,7 @@ const TICK_MS = 5000
 export const memoryTui: Plugin.Definition = {
   id: "opencode-memory",
   async setup(ctx) {
-    const [counts, setCounts] = createSignal({ short: 0, long: 0, expired: 0, size: 0 })
+    const [counts, setCounts] = createSignal({ short: 0, long: 0, habits: 0, expired: 0, size: 0 })
     const [projectID, setProjectID] = createSignal<string | undefined>(undefined)
 
     const refresh = () => {
@@ -77,11 +77,16 @@ export const memoryTui: Plugin.Definition = {
         const project = projectID()
         if (!project) return null
         const value = counts()
-        if (value.short === 0 && value.long === 0) return null
+        if (value.short === 0 && value.long === 0 && value.habits === 0) return null
         const size = value.size > 1024 * 1024 ? `${(value.size / 1024 / 1024).toFixed(1)}M` : `${Math.round(value.size / 1024)}K`
+        // The habits are counted apart from the memories: a habit is a way
+        // of working, and a fact is a thing that was learned. Mixing them
+        // would make the counter lie about what is remembered.
+        const parts = [`${value.long} mem`, `${value.short} note`]
+        if (value.habits > 0) parts.push(`${value.habits} habit`)
         return (
           <box flexDirection="column" gap={0}>
-            <text fg="gray">{`🧠 ${value.long} mem · ${value.short} note${value.size ? ` · ${size}` : ""}`}</text>
+            <text fg="gray">{`🧠 ${parts.join(" · ")}${value.size ? ` · ${size}` : ""}`}</text>
           </box>
         )
       },

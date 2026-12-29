@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BUILTIN_HABITS, cut, formatHabits, HABIT_BODY_LIMIT, HABIT_TOTAL_LIMIT, isLightTask, pickHabits } from "../src/habits"
 import { createService } from "../src/service"
+import { countByTier } from "../src/store"
 import { habitTool } from "../src/tools"
 
 /** A fresh memory file in a temp directory. */
@@ -139,6 +140,37 @@ describe("the habit memories", () => {
     const picked = service.habits("osv install")
     const body = picked.find((habit) => habit.title === "Long habit")?.body ?? ""
     expect(body.length).toBeLessThanOrEqual(HABIT_BODY_LIMIT + 1)
+    service.close()
+  })
+})
+
+describe("the counter", () => {
+  test("a habit is counted apart from the memories", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      { title: "a fact", body: "the body of a fact", tier: "long", kind: "fact", tags: [], scope: "project", session_id: "s1" },
+      { title: "a note", body: "the body of a note", tier: "short", kind: "note", tags: [], scope: "project", session_id: "s1" },
+      { title: "a habit", body: "the body of a habit", tier: "long", kind: "habit", tags: [], scope: "project", session_id: "s1" },
+    ])
+    service.flush()
+    const counted = countByTier(service.store, "p1", Math.floor(Date.now() / 1000))
+    expect(counted.long).toBe(1)
+    expect(counted.short).toBe(1)
+    expect(counted.habits).toBe(1)
+    service.close()
+  })
+
+  test("an expired habit is not counted", () => {
+    const path = tempPath()
+    const service = createService("p1", path)
+    service.writeMany([
+      { title: "a habit", body: "the body of a habit", tier: "long", kind: "habit", tags: [], scope: "project", session_id: "s1" },
+    ])
+    service.flush()
+    service.store.db.query("UPDATE items SET expires_at = 0").run()
+    const counted = countByTier(service.store, "p1", Math.floor(Date.now() / 1000))
+    expect(counted.habits).toBe(0)
     service.close()
   })
 })
