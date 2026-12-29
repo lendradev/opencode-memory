@@ -203,8 +203,16 @@ The memory loop is not a habit: it is carried by the instruction in the memory
 block, so it is not paid for twice.
 
 At most three habits ride along, 600 characters in total. Past that, the
-least fitting habit is dropped. A written habit takes at most half of the
-slots, so the built-in ones are never crowded out.
+least fitting habit is dropped.
+
+There is no count for its own sake. The budget of characters decides how
+many fit, and a habit that says the same thing as one that is already
+there is dropped whatever the count is - two habits that mean the same
+thing cost twice and teach once. The count is only a backstop for a store
+full of very short habits.
+
+A habit tagged `always` comes first. It holds in every task, so it is the
+one that may not be pushed out.
 
 Writing a habit of your own: a memory of kind `habit`. The title is the
 name of the habit, the body is the instruction, the tags are the words that

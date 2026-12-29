@@ -125,10 +125,12 @@ flowchart TD
 A habit is not a memory. A memory holds a fact about the world; a habit holds
 a way of working. The memory is asked for, the habit shows up.
 
-Habits are injected into the prompt on every request they apply to - at most
-three, 600 characters in total, each one a single line. Write your own as a
-memory of kind `habit`, and its tags decide which tasks it rides along with.
-The tag `always` makes it ride along with every task.
+Habits are injected into the prompt on every request they apply to. The
+budget of characters decides how many fit - there is no count for its own
+sake - and a habit that says the same thing as one that is already there is
+dropped. Write your own as a memory of kind `habit`, and its tags decide
+which tasks it rides along with. The tag `always` makes it ride along with
+every task, and it comes first.
 
 ## Picking up where you left off
 
