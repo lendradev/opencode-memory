@@ -8,9 +8,20 @@
  */
 import { SystemPart } from "@opencode/ai/effect"
 import type { Plugin } from "@opencode/plugin"
+import { formatHabits } from "./habits"
 import { memoryPath, projectScope } from "./paths"
 import { createService, type Service } from "./service"
-import { forgetTool, forgetBulkTool, recallTool, writeTool, writeBulkTool, feedbackTool, feedbackBulkTool } from "./tools"
+import {
+  forgetTool,
+  forgetBulkTool,
+  guideTool,
+  habitTool,
+  recallTool,
+  writeTool,
+  writeBulkTool,
+  feedbackTool,
+  feedbackBulkTool,
+} from "./tools"
 
 /** How many memories go into the prompt. */
 const DIGEST_LIMIT = 6
@@ -20,6 +31,8 @@ export const memoryPlugin: Plugin.Plugin = {
   async setup(ctx) {
     const service = createService(projectScope(ctx.location.project), memoryPath())
     await ctx.tool.transform((editor) => {
+      editor.add(guideTool() as never)
+      editor.add(habitTool(service) as never)
       editor.add(writeTool(service) as never)
       editor.add(writeBulkTool(service) as never)
       editor.add(recallTool(service) as never)
@@ -31,9 +44,15 @@ export const memoryPlugin: Plugin.Plugin = {
     await ctx.session.hook("context", async (request) => {
       const query = lastUserText(request.messages)
       if (!query) return
+      const parts: string[] = []
+      // The habits go first: they are short, and they say how to work before
+      // the memory says what is known.
+      const habits = formatHabits(service.habits(query))
+      if (habits) parts.push(`## Habits\n\n${habits}`)
       const digest = service.digest(query, DIGEST_LIMIT)
-      if (!digest) return
-      request.system.push(SystemPart.make(`## Memory\n\n${digest}`))
+      if (digest) parts.push(`## Memory\n\n${digest}`)
+      if (parts.length === 0) return
+      request.system.push(SystemPart.make(parts.join("\n\n")))
     })
     return () => {
       service.close()

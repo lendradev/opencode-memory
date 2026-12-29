@@ -7,6 +7,7 @@
  */
 import { createHash } from "node:crypto"
 import type { Store } from "./db"
+import { cut, HABIT_BODY_LIMIT } from "./habits"
 import { GLOBAL_SCOPE } from "./paths"
 
 export type Tier = "short" | "long"
@@ -64,6 +65,10 @@ export const KIND_MIN_HOURS: Record<string, number> = {
   decision: 24 * 7,
   procedure: 24 * 7,
   cache: 24 * 7,
+  // A habit is a way of working, so it outlives a note - but not by much. A
+  // standing instruction that lives for a year is a stale instruction with
+  // authority, so a habit is given a week and then has to be earned again.
+  habit: 24 * 7,
 }
 
 /** Column weights for bm25: a title match says more than a body match. */
@@ -326,6 +331,37 @@ export function countByTier(store: Store, project_id: string, now: number): { sh
     long: Number(row?.long_count ?? 0),
     expired: Number(row?.expired_count ?? 0),
   }
+}
+
+/**
+ * The habit memories of one project.
+ *
+ * A habit can be built in (see habits.ts) or written by the agent as a memory
+ * of kind "habit". The tags of such a memory are the keywords that make it
+ * apply: a habit tagged "git" rides along with a task that talks about git.
+ *
+ * The body is cut to the habit limit. A habit is one instruction, and an
+ * instruction that needs a paragraph is not one - it is a document that
+ * costs a document on every request.
+ */
+export function listHabitMemories(
+  store: Store,
+  options: { readonly project_id: string; readonly now: number },
+): Array<{ title: string; body: string; keywords: string[] }> {
+  const rows = store.db
+    .query(
+      `SELECT title, body, tags
+         FROM items
+        WHERE kind = 'habit'
+          AND (project_id = ? OR project_id = 'global')
+          AND expires_at > ?`,
+    )
+    .all(options.project_id, options.now) as Array<Record<string, unknown>>
+  return rows.map((row) => ({
+    title: String(row.title),
+    body: cut(String(row.body ?? ""), HABIT_BODY_LIMIT),
+    keywords: String(row.tags ?? "").split(/\s+/).filter(Boolean),
+  }))
 }
 
 /**

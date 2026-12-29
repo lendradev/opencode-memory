@@ -13,6 +13,7 @@ import {
   countByTier,
   findDuplicate,
   KIND_MIN_HOURS,
+  listHabitMemories,
   listRecent,
   overlap,
   recordFeedback,
@@ -27,6 +28,7 @@ import {
   type Item,
   type Tier,
 } from "./store"
+import { BUILTIN_HABITS, formatHabits, isLightTask, pickHabits, type Habit } from "./habits"
 
 export interface WriteInput {
   title: string
@@ -103,6 +105,8 @@ export interface Service {
   feedbackMany(entries: readonly BulkFeedbackEntry[]): BulkFeedbackResult[]
   /** The digest of the memories worth injecting into a prompt. */
   digest(query: string, limit: number): string
+  /** The habits that ride along with a task. */
+  habits(query: string, limit?: number): Habit[]
   stats(): { short: number; long: number; expired: number; queued: number }
   flush(): void
   close(): void
@@ -306,6 +310,42 @@ export function createService(project_id: string, path: string): Service {
     return results
   }
 
+  /**
+   * The habits that ride along with a task.
+   *
+   * The habit memories of the project come first: they are the ones this
+   * codebase asked for, and they outrank the built-in ones. The built-in
+   * habits fill what is left.
+   *
+   * A written habit applies when the task names one of its tags, or when it
+   * has no tags and the task is light.
+   *
+   * The list is short on purpose. Three lines of habit cost less than one
+   * paragraph, and the paragraph would cost itself on every request.
+   */
+  const habits = (query: string, limit?: number): Habit[] => {
+    flush()
+    const now = Math.floor(Date.now() / 1000)
+    const max = limit ?? 3
+    const light = isLightTask(query)
+    const picked: Habit[] = []
+    const text = query.toLowerCase()
+    for (const memory of listHabitMemories(store, { project_id, now })) {
+      if (picked.length >= max) break
+      const applies =
+        memory.keywords.length > 0
+          ? memory.keywords.some((keyword) => text.includes(keyword.toLowerCase()))
+          : light
+      if (applies) picked.push({ id: "", title: memory.title, body: memory.body })
+    }
+    if (picked.length < max) {
+      for (const habit of pickHabits(query, { light, limit: max - picked.length })) {
+        picked.push(habit)
+      }
+    }
+    return picked
+  }
+
   const stats = () => {
     const now = Math.floor(Date.now() / 1000)
     const counts = countByTier(store, project_id, now)
@@ -324,6 +364,7 @@ export function createService(project_id: string, path: string): Service {
     feedback,
     feedbackMany,
     digest,
+    habits,
     stats,
     flush,
     close() {

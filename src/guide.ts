@@ -1,0 +1,196 @@
+/**
+ * The guide: how to use this plugin, as text an agent can read.
+ *
+ * The tool descriptions say what each tool takes. They cannot say when to
+ * call it, what the ranking rewards, or which mistakes cost a memory its
+ * place. That is what the guide is for: the policy the tools implement, in
+ * words, so an agent that has never used the plugin can still use it right.
+ *
+ * The text lives here, apart from the tools, because it is documentation
+ * about the plugin - not behaviour. One file, one owner.
+ */
+
+/** The topics the guide can answer. */
+export const GUIDE_TOPICS = ["workflow", "tiers", "scope", "search", "feedback", "habits", "bulk", "all"] as const
+
+export type GuideTopic = (typeof GUIDE_TOPICS)[number]
+
+/** One topic of the guide, apart from "all". */
+export type GuideSection = Exclude<GuideTopic, "all">
+
+/** The text of every topic. */
+const TOPICS: Record<GuideSection, string> = {
+  workflow: `## Memory: the loop
+
+Recall before, write after, close the loop.
+
+1. **Recall first** before any operation that was done before and cost
+   something: a dependency scan, an API lookup, a large file read, a long
+   test suite. A memory that already holds the answer turns that work into
+   one tool call.
+2. **Write after** a finding that was expensive to get: what it is, how to
+   reproduce it, and where it applies. Use tier "long" and a kind that
+   matches the content.
+3. **Write a note** for things needed in the next hours, not beyond: the
+   plan in progress, the paths already searched, the open questions.
+4. **Report the outcome** of every memory you actually used. A memory that
+   was wrong and left in place is worse than no memory: it keeps answering
+   with the wrong thing.
+5. **Forget** a memory that is no longer true at all.
+6. **Use the bulk tools** when more than one memory changes. One call, one
+   transaction - cheaper than the single tool called repeatedly.
+
+Tools: memory_recall, memory_write, memory_write_bulk, memory_feedback,
+memory_feedback_bulk, memory_forget, memory_forget_bulk.`,
+
+  tiers: `## Memory: tier, kind, TTL
+
+Two tiers, one file. Every memory has a TTL; none is permanent. A memory
+that is recalled gets its expiry pushed out by its own lifetime, so being
+used is what keeps it alive. A memory nobody uses runs out and is pruned.
+
+| tier | For | TTL |
+|---|---|---|
+| short | working notes: plan in progress, paths found, open questions | 12 hours |
+| long | facts that stay true: a library's API, a project layout, an expensive scan result | 365 days |
+
+\`kind\` sets a floor, because knowledge outlives the task that produced it:
+
+| kind | For | Minimum TTL |
+|---|---|---|
+| note | working note | follows the tier (12 hours in short) |
+| fact | fact about a system, API or configuration | 7 days |
+| lesson | lesson from a failure | 7 days |
+| decision | a decision and its reason | 7 days |
+| procedure | steps that can be repeated | 7 days |
+| cache | the result of an expensive check | 7 days |
+
+The final TTL is max(ttl_hours, kind floor, tier default). A "short" memory
+of kind "fact" lives 7 days, not 12 hours; a "long" memory of kind "note"
+lives 365 days. \`ttl_hours\` overrides the tier default but never the kind
+floor.`,
+
+  scope: `## Memory: scope
+
+Every memory carries a project id, taken from the opencode project of the
+workspace. Two workspaces have different ids, so a memory written in one
+project is never served in another. A search always looks at this project
+plus the global ones.
+
+\`scope: "global"\` (long tier only) puts the memory in every project. Use it
+only for facts that hold everywhere - the result of a scan of one package
+version, a toolchain gotcha that is not tied to a codebase.
+
+\`scope: "project"\` (the default) keeps the memory inside this workspace.
+Everything about a specific codebase belongs here: its layout, its APIs, its
+decisions.
+
+Global memories are checked for duplicates against global memories only; a
+project memory is checked against its own project and the global ones it
+inherits.`,
+
+  search: `## Memory: how a recall finds things
+
+Lookup is FTS5 on whole words (porter stemming, unicode61). If no whole
+word matches, it falls back to a trigram match, which finds a shared
+substring of three characters or more. Natural language rarely shares a
+whole token with a stored fact, so the fallback is what makes recall work
+in practice.
+
+Ranking is: lexical relevance + decayed recency + usage reinforcement +
+feedback weight.
+
+- relevance: bm25, a title match counts more than a body match, a tag match
+  counts more than a body match.
+- recency: half-life 60 days.
+- reinforcement: 0.15 per use, half-life 45 days, capped at 12.
+- feedback: useful +1.0, dead end -1.0, corrected -3.0, half-life 90 days.
+
+A query of one or two words is enough. Leave the query out to list the most
+recent memories instead - that is how you find the id of a memory you want
+to remove.`,
+
+  feedback: `## Memory: closing the loop
+
+Feedback is not a log. It changes the ranking immediately, and the effect
+decays over time (half-life 90 days), so a memory that keeps being wrong
+loses its place and a memory that keeps proving useful rises.
+
+| outcome | When | Effect |
+|---|---|---|
+| useful | it was right and helped | +1.0 |
+| dead_end | it led nowhere | -1.0 |
+| corrected | it was wrong | -3.0, marked as corrected, and its TTL cut to 7 days |
+
+A corrected memory is not deleted by the correction. It may be right again
+after a change, but it must not keep its old place in the ranking while
+that is unproven.
+
+When you report "corrected", give the correction field: what the right
+answer was. That text is the record of what the memory got wrong, and the
+next session reads it.
+
+If you use several memories in one piece of work, use memory_feedback_bulk:
+one call, one transaction.`,
+
+  habits: `## Memory: the habits
+
+A habit is not a memory. A memory holds a fact about the world; a habit holds
+a way of working. The memory is asked for, the habit shows up.
+
+Habits are injected automatically with every request they apply to, at the
+top of the prompt, before the memory. They are short on purpose: a habit is
+one line, and at most three of them ride along. The built-in ones are:
+
+- Memory loop: recall before work that was done before and cost something.
+  Write only what was expensive to learn. Close the loop with feedback.
+- Light task: a light task is answered and stopped. Nothing there is worth a
+  memory - no write, no feedback, no cleanup.
+- Git workflow: work on a branch, commit with a semantic message, never push
+  without being asked.
+- Verify before done: do not report done without a tool result from after the
+  last edit.
+
+A habit applies when the task names one of its words, or - for the light task
+habit - when the task is short and asks for an answer rather than a change.
+
+You can write a habit yourself: a memory of kind "habit" whose body is the
+instruction and whose tags are the words that make it apply. A habit body is
+cut to 240 characters, and it lives for a week unless it keeps being used -
+a standing instruction that lives for a year is a stale instruction with
+authority.
+
+Read the habits of a task with memory_habit.`,
+
+  bulk: `## Memory: the bulk tools
+
+Three bulk tools, one for each way of changing memories. They exist for one
+reason: an agent that found five facts should call one tool, not five. The
+whole batch lands in one transaction, so it costs one write instead of
+five.
+
+| tool | Input | Result |
+|---|---|---|
+| memory_write_bulk | items: [{ title, body, tier, kind, tags, ttl_hours, scope }] | "Stored N memories in one transaction." plus the ids |
+| memory_forget_bulk | ids: [uuid] | "Removed N memories in one transaction." plus how many ids were not found |
+| memory_feedback_bulk | items: [{ id, outcome, correction }] | "Recorded N outcomes in one transaction." plus the new net feedback per id
+
+The duplicate check runs inside a batch too, so two items of one batch that
+say the same thing do not both land. An unknown id is reported back without
+stopping the rest of the batch.`,
+}
+
+/**
+ * The guide for one topic.
+ *
+ * An unknown topic falls back to the workflow, which is the part an agent
+ * needs first.
+ */
+export function guide(topic?: string): string {
+  const name = (topic ?? "workflow").trim().toLowerCase()
+  if (name === "all") {
+    return Object.values(TOPICS).join("\n\n")
+  }
+  const found = (GUIDE_TOPICS as readonly string[]).includes(name) ? (name as GuideSection) : undefined
+  return TOPICS[found ?? "workflow"]
+}

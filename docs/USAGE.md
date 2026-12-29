@@ -54,6 +54,8 @@ untuk banyak memori sekaligus — batch masuk satu transaksi.
 
 | Tool | Untuk |
 |---|---|
+| `memory_guides` | membaca cara pakai plugin ini |
+| `memory_habit` | melihat habit yang ikut dengan task |
 | `memory_write` | menyimpan satu memori |
 | `memory_write_bulk` | menyimpan banyak memori sekaligus |
 | `memory_recall` | mencari memori |
@@ -61,6 +63,64 @@ untuk banyak memori sekaligus — batch masuk satu transaksi.
 | `memory_feedback_bulk` | melaporkan hasil banyak memori |
 | `memory_forget` | menghapus satu memori |
 | `memory_forget_bulk` | menghapus banyak memori sekaligus |
+
+### `memory_guides`
+
+Membaca cara pakai plugin ini. Isinya kebijakan yang diimplementasikan tool:
+kapan recall, kapan write, tier dan kind mana yang dipakai, apa yang dicari
+ranking, dan bagaimana feedback mengubahnya.
+
+```json
+{ "topic": "tiers" }
+```
+
+| Field | Wajib | Arti |
+|---|---|---|
+| `topic` | tidak | `workflow` (default), `tiers`, `scope`, `search`, `feedback`, `habits`, `bulk`, `all` |
+
+Topic yang tidak dikenal jatuh ke `workflow` — bagian yang paling dibutuhkan
+pertama.
+
+### `memory_habit`
+
+Melihat habit yang ikut dengan task: instruksi singkat cara kerja.
+
+```json
+{ "query": "commit the branch" }
+```
+
+| Field | Wajib | Arti |
+|---|---|---|
+| `query` | tidak | Task-nya, untuk melihat habit mana yang cocok. Kosongkan untuk semua. |
+
+Habit otomatis disuntik ke prompt setiap request yang cocok, sebelum blok
+memory. Yang bawaan:
+
+| Habit | Kapan | Isi |
+|---|---|---|
+| Memory loop | selalu | Recall dulu sebelum kerja mahal yang pernah dikerjakan, tulis hanya yang mahal dipelajari, tutup loop dengan feedback |
+| Light task | task ringan | Task ringan dijawab lalu berhenti — tidak ada write, tidak ada feedback, tidak ada cleanup |
+| Git workflow | task menyebut git | Branch, commit semantic message, jangan push tanpa diminta |
+| Verify before done | task menyebut fix/bug/test/build | Jangan bilang selesai tanpa tool result setelah edit terakhir |
+
+Maksimal tiga habit per request, totalnya dibatasi 600 karakter. Habis itu
+habit yang paling tidak cocok dibuang.
+
+Menulis habit sendiri: memori dengan `kind: "habit"`. Title-nya nama
+habitnya, body-nya instruksinya, tags-nya kata yang membuatnya cocok.
+
+```json
+{
+  "title": "Run the OSV gate first",
+  "body": "Never install before the OSV scan passes.",
+  "tier": "long",
+  "kind": "habit",
+  "tags": ["osv", "install"]
+}
+```
+
+Body habit dipotong 240 karakter, jadi instruksi yang butuh paragraf bukan
+habit — itu dokumen yang biayanya dibayar tiap request.
 
 ### `memory_write`
 
@@ -245,8 +305,21 @@ tunggal: `useful` +1.0, `dead_end` -1.0, `corrected` -3.0 dan TTL item jadi
 
 ## 5. Yang disuntik ke prompt
 
-Tiap request ke model, plugin menambah satu bagian `## Memory` ke system
-prompt, berisi maksimal 6 memori yang paling relevan dengan pesan user
+Tiap request ke model, plugin menambah dua bagian ke system prompt.
+
+**Habit** dulu, karena itu cara kerja sebelum isi:
+
+```
+## Habits
+
+- Memory loop: Recall before work that was done before and cost something. Write only what was expensive to learn. Close the loop with feedback.
+- Git workflow: Git: work on a branch, commit with a semantic message, and never push without being asked.
+```
+
+Baris `## Habits` hanya muncul kalau ada habit yang cocok. Maksimal tiga
+baris, 600 karakter total.
+
+Lalu **memori** — maksimal 6 memori yang paling relevan dengan pesan user
 terakhir:
 
 ```

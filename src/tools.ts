@@ -1,10 +1,13 @@
 /**
  * The tools the agent uses to write and read its own memory.
  *
- * Six tools: write, recall, forget, feedback, and a bulk version of each of
- * the three that change something. The agent controls what enters the memory,
- * and the plugin puts the useful part of it into the prompt on its own.
+ * Seven tools: guide, write, recall, forget, feedback, and a bulk version of
+ * each of the three that change something. The agent controls what enters the
+ * memory, and the plugin puts the useful part of it into the prompt on its
+ * own.
  */
+import { GUIDE_TOPICS, guide } from "./guide"
+import { formatHabits } from "./habits"
 import type { Service, WriteInput } from "./service"
 import type { FeedbackOutcome, Tier } from "./store"
 
@@ -21,7 +24,73 @@ function readTags(value: unknown): string[] {
   return value.filter((entry): entry is string => typeof entry === "string").map((entry) => entry.trim()).filter(Boolean)
 }
 
-/** The tool that stores a memory. */
+/**
+ * The tool that lists the habits.
+ *
+ * The habits ride along with a task on their own. This tool is for the
+ * agent that wants to see them before it starts: what the plugin expects of
+ * it, and which habit it wrote itself.
+ */
+export function habitTool(service: Service) {
+  return {
+    name: "memory_habit",
+    description:
+      "List the habits that ride along with a task: short standing instructions about how to work, such as the memory loop, the git workflow, or the way this project always wants to be worked in. They are injected automatically, so call this when you want to see them, or to add one of your own by writing a memory of kind 'habit'.",
+    input: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "The task, to see which habits apply to it. Omit for all of them.",
+        },
+      },
+    },
+    options: { codemode: false },
+    execute: async (input: unknown) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      const query = String(args.query ?? "").trim()
+      const habits = query ? service.habits(query) : service.habits("")
+      if (habits.length === 0) return { content: "No habits apply." }
+      return { content: formatHabits(habits) }
+    },
+  }
+}
+
+/**
+ * The tool that explains how to use this plugin.
+ *
+ * The other tool descriptions say what each tool takes. This one says when
+ * to call it and what the plugin rewards, which is the part a description
+ * cannot carry. An agent that reads it once knows the whole loop: recall
+ * before, write after, close the loop.
+ */
+export function guideTool() {
+  return {
+    name: "memory_guides",
+    description:
+      "Read how to use this memory plugin: when to recall, when to write, which tier and kind to pick, what the ranking rewards, and how feedback changes it. Call it once at the start of a task that depends on what a previous session found out, or whenever the policy is unclear. Topics: 'workflow' (the loop), 'tiers' (tier, kind, TTL), 'scope' (project vs global), 'search' (how recall finds and ranks), 'feedback' (closing the loop), 'bulk' (the bulk tools), 'all' (everything).",
+    input: {
+      type: "object",
+      properties: {
+        topic: {
+          type: "string",
+          enum: [...GUIDE_TOPICS],
+          description: "Which part of the guide to read. Omit for the workflow.",
+        },
+      },
+    },
+    options: { codemode: false },
+    execute: async (input: unknown) => {
+      const args = (input ?? {}) as Record<string, unknown>
+      const topic = args.topic === undefined ? undefined : String(args.topic).trim().toLowerCase()
+      return { content: guide(topic) }
+    },
+  }
+}
+
+/**
+ * The tool that stores a memory.
+ */
 export function writeTool(service: Service) {
   return {
     name: "memory_write",
@@ -35,7 +104,7 @@ export function writeTool(service: Service) {
         tier: { type: "string", enum: ["short", "long"], description: "How long it should live." },
         kind: {
           type: "string",
-          enum: ["note", "fact", "lesson", "decision", "procedure", "cache"],
+          enum: ["note", "fact", "lesson", "decision", "procedure", "cache", "habit"],
           description: "What kind of memory it is.",
         },
         tags: { type: "array", items: { type: "string" }, description: "Words the next search would use." },
@@ -110,7 +179,7 @@ export function writeBulkTool(service: Service) {
               tier: { type: "string", enum: ["short", "long"], description: "How long it should live." },
               kind: {
                 type: "string",
-                enum: ["note", "fact", "lesson", "decision", "procedure", "cache"],
+                enum: ["note", "fact", "lesson", "decision", "procedure", "cache", "habit"],
                 description: "What kind of memory it is.",
               },
               tags: { type: "array", items: { type: "string" }, description: "Words the next search would use." },
