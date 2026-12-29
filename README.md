@@ -28,8 +28,10 @@ and counted in the sidebar.
 - [Install](#install)
 - [Use](#use)
 - [How it works](#how-it-works)
+- [Where the idea came from](#where-the-idea-came-from)
 - [Tools](#tools)
 - [Habits](#habits)
+- [Picking up where you left off](#picking-up-where-you-left-off)
 - [Configuration](#configuration)
 - [Develop](#develop)
 - [License](#license)
@@ -105,6 +107,46 @@ flowchart TD
 | `src/habits.ts` | The habits that ride along with a task |
 | `src/sessions.ts` | Whether a request is the first of its session |
 | `src/tui.tsx` | The counter in the sidebar |
+
+## Where the idea came from
+
+This plugin is an opencode-native reading of two things that already exist.
+
+**[Graphify](https://graphify.com/integrations/opencode)** is a code graph for
+agents: it maps imports, symbols and communities, so an agent can ask "what
+does this change touch" and get an answer with `path:line` citations. Its
+memory keeps the *why* next to the code, and every edge it hands over says
+how it was found - extracted from the source, inferred with a confidence, or
+ambiguous and left out. Two ideas came from it:
+
+- **The memory sits next to the thing it is about.** A fact about a function
+  belongs with that function. Here that is the `project_id`: a memory belongs
+  to the workspace it was written in, and it is never served in another one.
+- **Provenance over resemblance.** A fuzzy top-k of similar text throws away
+  the structure. Here that is the same argument against a plain similarity
+  score: the ranking carries the match itself, plus recency, usage and
+  feedback, and every answer traces to the rows it came from.
+
+**[Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/memory)**
+is an agent with persistent memory: a bounded, curated file that holds facts
+about the environment and lessons learned, injected into the prompt, with a
+hard character limit and an error when a write would push it over. Its
+memory is kept separate from its session search - one is what the agent
+should always know, the other is "what did we discuss last week". From it
+came:
+
+- **A hard budget, not a hope.** The habits have a character limit, and a
+  habit body is cut to 240 characters. A habit that needs a paragraph is a
+  document, and a document is paid for on every request.
+- **Memory and search are different things.** `memory_recall` finds
+  something by its words; the block that tells a new session where the
+  project stands is not a search result - it is what was left open.
+- **A fact and a way of working are different things.** A habit is not a
+  memory, and the counter in the sidebar keeps them apart.
+
+What is **not** from either: the two tiers with their TTLs, the feedback
+that demotes a wrong memory, the SQLite file with FTS5, and the tools. Those
+are this plugin's own.
 
 ## Tools
 

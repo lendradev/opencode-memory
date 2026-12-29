@@ -17,7 +17,51 @@ runs out and is pruned from the file. What keeps a memory alive is **using
 it**, not a flag: every time a memory is found, its expiry moves out by its
 own lifetime.
 
-## 2. How it works
+## 2. Where the idea came from
+
+This plugin is an opencode-native reading of two things that already exist.
+
+**[Graphify](https://graphify.com/integrations/opencode)** is a code graph
+for agents: it maps imports, symbols and communities so an agent can ask
+"what does this change touch" and get an answer with `path:line` citations.
+Its memory keeps the *why* next to the code - a note on a function, the
+incident behind it, the pull request that changed it - and every edge it
+hands over says how it was found: extracted from the source, inferred with a
+confidence, or ambiguous and left out. Two ideas came from it:
+
+- **The memory sits next to the thing it is about.** A fact about a
+  function belongs with that function, not in a pile of prose somewhere else.
+  Here that is the `project_id`: a memory belongs to the workspace it was
+  written in, and it is never served in another one.
+- **Provenance over resemblance.** Graphify is a graph because a fuzzy
+  top-k of similar text throws away the structure. Here that is the same
+  argument against a plain similarity score: the ranking carries the match
+  itself (bm25), plus recency, usage and feedback, and every answer can be
+  traced to the rows it came from.
+
+**[Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/memory)**
+is an agent with persistent memory: a bounded, curated `MEMORY.md` that
+holds facts about the environment and lessons learned, injected into the
+prompt, with a hard character limit and an error when a write would push it
+over. Its memory is separated from its session search - one is what the
+agent should always know, the other is "what did we discuss last week".
+
+From it came:
+
+- **A hard budget, not a hope.** The habits have a character limit
+  (600), and a habit body is cut to 240 characters. A habit that needs a
+  paragraph is a document, and a document is paid for on every request.
+- **Memory and search are different things.** `memory_recall` finds
+  something by its words; the block that tells a new session where the
+  project stands is not a search result - it is what was left open.
+- **A fact and a way of working are different things.** A habit is not a
+  memory, and the counter in the sidebar keeps them apart.
+
+What is **not** from either of them: the two tiers with their TTLs, the
+feedback that demotes a wrong memory, the SQLite file with FTS5, and the
+tools. Those are this plugin's own.
+
+## 3. How it works
 
 ```mermaid
 flowchart TD
@@ -107,7 +151,7 @@ sequenceDiagram
 A fact is something the world looks like. A habit is a way of working. An
 instruction is the policy that says which of the two to write and when.
 
-## 3. Tier, kind, and TTL
+## 4. Tier, kind, and TTL
 
 `kind` sets a lifetime floor, because knowledge outlives the task that
 produced it:
@@ -127,7 +171,7 @@ memory of kind `fact` lives 7 days, not 12 hours. A `long` memory of kind
 `note` lives 10 years. `ttl_hours` overrides the tier default but never the
 kind floor.
 
-## 4. Scope: so nothing lands on the wrong project
+## 5. Scope: so nothing lands on the wrong project
 
 Every memory carries a `project_id`. The scope comes from opencode's
 `location.project.id`, which is a hash of the workspace path. Two workspaces
@@ -144,7 +188,7 @@ decisions.
 
 Every query looks at: `WHERE project_id = <this project> OR project_id = 'global'`.
 
-## 5. Tools
+## 6. Tools
 
 One tool per action, and a bulk version of each tool that changes something.
 The single tool for one memory, the bulk tool for many - the batch lands in
@@ -432,7 +476,7 @@ stopping the rest of the batch. Each outcome has the same effect as the
 single `memory_feedback`: `useful` +1.0, `dead_end` -1.0, `corrected` -3.0
 and the item's TTL cut to 7 days.
 
-## 6. What goes into the prompt
+## 7. What goes into the prompt
 
 Every request to the model gets two blocks in the system prompt.
 
@@ -472,7 +516,7 @@ exists, and that it has to be read, written to, and rated. The tool names are
 already in the agent's tool schema, and the details are in `memory_guides`,
 so repeating them here would cost tokens on every request for nothing.
 
-## 7. Picking up where the last session stopped
+## 8. Picking up where the last session stopped
 
 A new session in opencode starts blind. It knows the project it is in, and
 it knows nothing about what the last session found or left open. That is
@@ -507,7 +551,7 @@ is blind again. The same goes for the habits and the memory instruction:
 they are injected on every request, and a request without user text - which
 is what a compaction can leave behind - still gets them.
 
-## 8. The sidebar panel
+## 9. The sidebar panel
 
 One line in the sidebar footer:
 
@@ -525,7 +569,7 @@ when there are any.
 The panel is read-only: it opens the same file without writing, so it cannot
 lock the server's writes.
 
-## 9. When to recall, when to write
+## 10. When to recall, when to write
 
 Practical rules for an agent:
 
@@ -544,7 +588,7 @@ Practical rules for an agent:
    `memory_forget_bulk`, `memory_feedback_bulk`. One call, one transaction -
    cheaper than the single tool called over and over.
 
-## 10. Integration with a skill pack or another agent
+## 11. Integration with a skill pack or another agent
 
 This plugin is not MCP - there is no MCP server to run. Another agent needs
 the tool names and the shape of their inputs.
@@ -625,7 +669,7 @@ sqlite3 ~/.opencode/memories/memory.db \
   "SELECT tier, kind, title, body FROM items WHERE expires_at > unixepoch() AND project_id = 'global' LIMIT 10"
 ```
 
-## 11. How the file is kept
+## 12. How the file is kept
 
 | Thing | What happens |
 |---|---|
@@ -645,13 +689,13 @@ trigram index it replaced was the biggest thing in the file - 1.36 MB of a
 2.1 MB database, because every three characters of every body were indexed
 twice.
 
-## 12. Environment variables
+## 13. Environment variables
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `OPENCODE_MEMORY_PATH` | `$HOME/.opencode/memories` | Folder where the memory file lives |
 
-## 13. Deliberately not here
+## 14. Deliberately not here
 
 - Embedding / vector search. FTS5 plus a substring scan is enough, and it
   needs no external model and no extra dependency.
