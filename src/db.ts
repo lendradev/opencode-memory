@@ -36,36 +36,26 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS items_scope ON items(project_id, tier, expires_at);
 CREATE INDEX IF NOT EXISTS items_expiry ON items(expires_at);
 CREATE INDEX IF NOT EXISTS items_session ON items(session_id);
+CREATE INDEX IF NOT EXISTS items_kind ON items(kind, project_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
   title, body, tags,
-  content='items', content_rowid='rowid',
   tokenize="porter unicode61 remove_diacritics 2"
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS items_tri USING fts5(
-  title, body,
-  content='items', content_rowid='rowid',
-  tokenize="trigram"
 );
 
 CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
   INSERT INTO items_fts(rowid, title, body, tags) VALUES (new.rowid, new.title, new.body, new.tags);
-  INSERT INTO items_tri(rowid, title, body) VALUES (new.rowid, new.title, new.body);
 END;
 
 CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
-  INSERT INTO items_fts(items_fts, rowid, title, body, tags) VALUES('delete', old.rowid, old.title, old.body, old.tags);
-  INSERT INTO items_tri(items_tri, rowid, title, body) VALUES('delete', old.rowid, old.title, old.body);
+  DELETE FROM items_fts WHERE rowid = old.rowid;
 END;
 
 CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items
 WHEN new.title IS NOT old.title OR new.body IS NOT old.body OR new.tags IS NOT old.tags
 BEGIN
-  INSERT INTO items_fts(items_fts, rowid, title, body, tags) VALUES('delete', old.rowid, old.title, old.body, old.tags);
+  DELETE FROM items_fts WHERE rowid = old.rowid;
   INSERT INTO items_fts(rowid, title, body, tags) VALUES (new.rowid, new.title, new.body, new.tags);
-  INSERT INTO items_tri(items_tri, rowid, title, body) VALUES('delete', old.rowid, old.title, old.body);
-  INSERT INTO items_tri(rowid, title, body) VALUES (new.rowid, new.title, new.body);
 END;
 `
 
@@ -99,19 +89,81 @@ function migrate(db: Database): void {
   // A file that needed a column is a file written by an older version. Its
   // rows were written before the triggers existed, so the search index has
   // the rows but not their tokens: a search finds nothing. The rebuild is
-  // the standard FTS5 rebuild, and it is what makes those rows findable.
+  // what makes those rows findable.
   if (changed) reindex(db)
+
+  // The trigram table is gone. It cost more file than the whole store: on a
+  // real file it was 1.36 MB of a 2.1 MB database, because every three
+  // characters of every body were indexed twice. The substring lookup it
+  // served is done by a scan now, and the scan is fast enough at the size
+  // this store reaches.
+  //
+  // The trigram index is replaced by a plain FTS5 table. The old one was an
+  // external-content table, which keeps its index in step with the table by
+  // hand - and a hand-kept index that gets out of step makes SQLite say
+  // "database disk image is malformed" on the next write. A plain table
+  // holds its own copy, so a write can never fail that way.
+  if (!hasPlainIndex(db)) {
+    // The triggers go first. The ones in the file are the old ones, and they
+    // write into the trigram table - so a write after the table is dropped
+    // would fail with "no such table".
+    db.exec("DROP TRIGGER IF EXISTS items_ai")
+    db.exec("DROP TRIGGER IF EXISTS items_ad")
+    db.exec("DROP TRIGGER IF EXISTS items_au")
+    db.exec("DROP TRIGGER IF EXISTS items_au_old")
+    db.exec("DROP TRIGGER IF EXISTS items_au_new")
+    db.exec("DROP TRIGGER IF EXISTS items_tri_ai")
+    db.exec("DROP TRIGGER IF EXISTS items_tri_ad")
+    db.exec("DROP TRIGGER IF EXISTS items_tri_au")
+    db.exec("DROP TABLE IF EXISTS items_tri")
+    db.exec("DROP TABLE IF EXISTS items_fts")
+    // The schema puts the table and its triggers back, in their new shape.
+    db.exec(SCHEMA)
+    reindex(db)
+  }
+}
+
+/**
+ * Whether the search index is already the one this version wants.
+ *
+ * An external-content table is stored as a table with a `content` option, so
+ * the two kinds are told apart by their definition. The tokenizer is checked
+ * too: a plain table without the porter tokenizer indexes the words
+ * unstemmed, and a search for a stemmed word would miss it.
+ *
+ * The check is what keeps the migration from rewriting the index on every
+ * open - the index of a store with thousands of memories is not cheap to
+ * rebuild.
+ */
+function hasPlainIndex(db: Database): boolean {
+  const row = db
+    .query("SELECT sql FROM sqlite_master WHERE name = 'items_fts'")
+    .get() as { sql?: string } | null
+  if (!row?.sql) return false
+  if (/content\s*=/.test(row.sql)) return false
+  return /porter/i.test(row.sql)
 }
 
 /**
  * Puts every item into the search index.
  *
- * The rebuild is the standard FTS5 rebuild: delete everything from the index
- * and insert it again from the table.
+ * The index is a plain FTS5 table, so it holds its own copy of the text and
+ * the rows are copied in one by one. The standard 'rebuild' command only
+ * works for an external-content table, and the point of leaving that kind
+ * behind was to stop relying on it.
  */
 function reindex(db: Database): void {
-  db.exec("INSERT INTO items_fts(items_fts) VALUES('rebuild')")
-  db.exec("INSERT INTO items_tri(items_tri) VALUES('rebuild')")
+  db.exec("DELETE FROM items_fts")
+  const rows = db.query("SELECT rowid, title, body, tags FROM items").all() as Array<{
+    rowid: number
+    title: string
+    body: string
+    tags: string
+  }>
+  const insert = db.query("INSERT INTO items_fts(rowid, title, body, tags) VALUES (?, ?, ?, ?)")
+  db.transaction(() => {
+    for (const row of rows) insert.run(row.rowid, row.title, row.body, row.tags)
+  })()
 }
 
 /** The database one store owns. */
@@ -122,6 +174,10 @@ export interface Store {
   writeBatch(items: readonly NewItem[]): void
   /** Removes every expired item. Returns how many went. */
   prune(now: number): number
+  /** Folds the write-ahead log back into the file and empties it. */
+  checkpoint(): void
+  /** Rewrites the file so it gives back the space of deleted rows. */
+  compact(): void
   close(): void
 }
 
@@ -190,6 +246,26 @@ export function openStore(path: string, options: { readonly?: boolean } = {}): S
       // Every memory has an expiry. There is no permanent item.
       const result = db.query("DELETE FROM items WHERE expires_at <= ?").run(now)
       return Number(result.changes)
+    },
+    checkpoint() {
+      // The write-ahead log grows with every write and is only folded back
+      // into the file when SQLite decides to. On a real file it reached
+      // 4 MB next to a 2 MB database. TRUNCATE folds it back and empties it.
+      try {
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+      } catch {
+        // A locked file is not a reason to break the session.
+      }
+    },
+    compact() {
+      // VACUUM gives the file back the pages the deleted memories took.
+      // It rewrites the whole file, so it runs when the file is closed and
+      // not while a session is working.
+      try {
+        db.exec("VACUUM")
+      } catch {
+        // A locked file is not a reason to break the session.
+      }
     },
     close() {
       db.close()

@@ -47,7 +47,7 @@ describe("the feedback", () => {
     service.close()
   })
 
-  test("a corrected memory is given a week, not a year", () => {
+  test("a corrected memory is given a week, not ten years", () => {
     const path = tempPath()
     const service = createService("p1", path)
     const written = service.write({
@@ -64,7 +64,7 @@ describe("the feedback", () => {
       expires_at: number
       ttl_hours: number
     }
-    expect(row.ttl_hours).toBe(24 * 365)
+    expect(row.ttl_hours).toBe(24 * 365 * 10)
     service.feedback(written.id, "corrected")
     const after = service.store.db.query("SELECT expires_at, ttl_hours FROM items WHERE id = ?").get(written.id) as {
       expires_at: number

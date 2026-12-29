@@ -45,7 +45,11 @@ export interface Hit {
 /** How long a memory of each tier lives, in hours. */
 export const TTL_HOURS: Record<Tier, number> = {
   short: 12,
-  long: 24 * 365,
+  // Ten years. Knowledge should not expire because a project was quiet for a
+  // while: the API a library exposes does not change because nobody looked.
+  // A memory is still kept alive by being recalled, and a fact that turned
+  // out to be wrong is demoted by feedback, not by the calendar.
+  long: 24 * 365 * 10,
 }
 
 /**
@@ -169,12 +173,28 @@ function quote(term: string): string {
 }
 
 /**
+ * Escapes the characters that carry a meaning in a LIKE pattern.
+ *
+ * A term comes from the agent, so it can hold a percent sign or an
+ * underscore. Left alone, they would match every character and the search
+ * would return the whole store.
+ */
+function likeEscape(term: string): string {
+  return term.replace(/[\\%_]/g, (character) => `\\${character}`)
+}
+
+/**
  * Reads the memories that match a query.
  *
- * The token FTS table finds the items that share a whole word with the query.
- * When it finds nothing, the trigram table finds the items that share a
- * substring - natural language rarely shares a whole token with a stored
- * fact.
+ * The FTS table finds the items that share a whole word with the query.
+ * When it finds nothing, a scan finds the items that share a substring -
+ * natural language rarely shares a whole token with a stored fact.
+ *
+ * The scan is a LIKE over the scoped rows, not an index. The trigram index
+ * that used to answer this was the biggest thing in the file: 1.36 MB of a
+ * 2.1 MB database, because every three characters of every body were
+ * indexed twice. The scan reads the same rows the duplicate check already
+ * reads, and it is faster than the index at the size this store reaches.
  */
 export function search(
   store: Store,
@@ -218,35 +238,69 @@ export function search(
 
   let hits = rows.map((row) => toHit(row, options.now))
   if (hits.length === 0) {
-    const trigramTerms = terms.filter((term) => term.length >= 3)
-    if (trigramTerms.length === 0) return []
-    const triRows = store.db
-      .query(
-        `SELECT i.id, i.tier, i.kind, i.title, i.body, i.tags, i.project_id, i.session_id,
-                i.created_at, i.updated_at, i.expires_at, i.ttl_hours, i.use_count, i.last_used, i.feedback, i.corrected_at,
-                bm25(items_tri) AS rank
-           FROM items_tri
-           JOIN items i ON i.rowid = items_tri.rowid
-          WHERE items_tri MATCH ?
-            AND (i.project_id = ? OR i.project_id = 'global')
-            AND i.tier IN (${tierFilter})
-            ${expiryClause}
-          ORDER BY rank
-          LIMIT 100`,
-      )
-      .all(
-        trigramTerms.map(quote).join(" OR "),
-        options.project_id,
-        ...options.tiers,
-        ...(options.includeExpired ? [] : [options.now]),
-      ) as Array<Record<string, unknown>>
-    hits = triRows.map((row) => toHit(row, options.now))
+    hits = substringHits(store, terms, options)
   }
 
   return hits
     .map((hit) => ({ ...hit, score: score(hit.item, hit.relevance, options.now) }))
     .sort((a, b) => b.score - a.score)
     .slice(0, options.limit)
+}
+
+/**
+ * The memories that share a substring with the query.
+ *
+ * The scan reads the rows of the scope and asks SQLite for the ones whose
+ * title or body holds the term. The relevance is the share of the terms
+ * that were found, so a memory that holds all of them outranks one that
+ * holds a single one.
+ */
+function substringHits(
+  store: Store,
+  terms: readonly string[],
+  options: {
+    readonly project_id: string
+    readonly tiers: readonly Tier[]
+    readonly limit: number
+    readonly now: number
+    readonly includeExpired?: boolean
+  },
+): Hit[] {
+  const longTerms = terms.filter((term) => term.length >= 3)
+  if (longTerms.length === 0) return []
+  const tierFilter = options.tiers.map(() => "?").join(",")
+  const expiryClause = options.includeExpired ? "" : "AND expires_at > ?"
+  const rows = store.db
+    .query(
+      `SELECT id, tier, kind, title, body, tags, project_id, session_id,
+              created_at, updated_at, expires_at, ttl_hours, use_count, last_used, feedback, corrected_at
+         FROM items
+        WHERE (project_id = ? OR project_id = 'global')
+          AND tier IN (${tierFilter})
+          ${expiryClause}
+          AND (${longTerms.map(() => "(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')").join(" OR ")})
+        LIMIT 200`,
+    )
+    .all(
+      options.project_id,
+      ...options.tiers,
+      ...(options.includeExpired ? [] : [options.now]),
+      ...longTerms.flatMap((term) => {
+        const pattern = `%${likeEscape(term)}%`
+        return [pattern, pattern]
+      }),
+    ) as Array<Record<string, unknown>>
+
+  const hits: Hit[] = []
+  for (const row of rows) {
+    const text = `${String(row.title ?? "")} ${String(row.body ?? "")}`.toLowerCase()
+    let found = 0
+    for (const term of longTerms) if (text.includes(term)) found++
+    if (found === 0) continue
+    const item = toHit({ ...row, rank: 0 }, options.now).item
+    hits.push({ item, relevance: found / longTerms.length, score: 0 })
+  }
+  return hits
 }
 
 /** Reads one row into a hit. */

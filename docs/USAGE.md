@@ -1,113 +1,203 @@
-# Cara Pakai opencode-memory
+# Usage
 
-Dokumentasi lengkap untuk agent dan manusia.
+How `opencode-memory` works, and how to use it.
 
-## 1. Konsep
+## 1. The idea
 
-Plugin menyimpan dua lapis memori dalam **satu file** (`$HOME/.opencode/memories/memory.db`):
+The plugin keeps two layers of memory in **one file**
+(`$HOME/.opencode/memories/memory.db`):
 
-| Tier | Untuk apa | TTL default |
+| Tier | For | Default TTL |
 |---|---|---|
-| `short` | Working notes: rencana jalan, path yang sudah dicari, pertanyaan terbuka | 12 jam |
-| `long` | Fakta yang bertahan: API sebuah library, layout project, hasil scan yang mahal | 365 hari |
+| `short` | Working notes: plan in progress, paths already searched, open questions | 12 hours |
+| `long` | Knowledge that stays true: a library's API, a project layout, an expensive scan result | 3650 days (10 years) |
 
-**Semua memori punya TTL.** Tidak ada memori abadi. Seekor memori yang tidak
-pernah dipanggil akan kedaluwarsa dan dihapus dari file. Yang membuat memori
-bertahan adalah **dipakai**, bukan flag: setiap kali memori ditemukan,
-tenggat waktunya digeser ke depan sebesar TTL-nya.
+**Every memory has a TTL.** Nothing is permanent. A memory nobody recalls
+runs out and is pruned from the file. What keeps a memory alive is **using
+it**, not a flag: every time a memory is found, its expiry moves out by its
+own lifetime.
 
-## 2. Tier, kind, dan TTL
+## 2. How it works
 
-`kind` menentukan lifetime minimum, karena knowledge outlive task:
+```mermaid
+flowchart TD
+    subgraph User["User asks something"]
+        U[Last user message]
+    end
 
-| `kind` | Untuk apa | TTL minimum |
+    subgraph Plugin["opencode-memory plugin"]
+        HOOK["context hook<br/>(every request)"]
+        HAB["Habits<br/>max 3 lines, 600 chars"]
+        MEM["Memory digest<br/>max 6 memories"]
+        TOOLS["Agent tools"]
+    end
+
+    subgraph Store["memory.db (SQLite)"]
+        ITEMS[("items table<br/>tier, kind, ttl, scope")]
+        FTS[("items_fts<br/>FTS5 index")]
+    end
+
+    U --> HOOK
+    HOOK --> HAB
+    HOOK --> MEM
+    HAB --> SYSP[System prompt]
+    MEM --> SYSP[System prompt]
+    SYSP --> Agent[Model]
+    Agent --> TOOLS
+    TOOLS -->|write / forget / feedback| ITEMS
+    ITEMS -.->|triggers keep it in step| FTS
+    TOOLS -->|recall| FTS
+    FTS -->|hits| TOOLS
+    TOOLS -->|recall also pushes the expiry out| ITEMS
+
+    classDef store fill:#eef,stroke:#557
+    class ITEMS,FTS store
+```
+
+The read path and the write path:
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant P as Plugin
+    participant D as memory.db
+
+    A->>P: memory_recall("sqlite osv")
+    P->>D: FTS5 MATCH (whole words)
+    D-->>P: candidate rows
+    alt no whole word matched
+        P->>D: scan scoped rows for substrings
+        D-->>P: candidate rows
+    end
+    P->>P: rank: bm25 + recency + usage + feedback
+    P->>D: push expiry out on every hit
+    P-->>A: "- [long] title id=... body"
+
+    A->>P: memory_write(title, body, tier, kind)
+    P->>D: duplicate check (token overlap)
+    alt already known
+        D-->>P: existing id
+        P-->>A: "Already remembered as <id>"
+    else new
+        P->>D: queued write, one transaction
+        P-->>A: "Stored as <id>"
+    end
+
+    A->>P: memory_feedback(id, "corrected")
+    P->>D: feedback -3, TTL cut to 7 days
+    P-->>A: "Recorded corrected on <id>"
+```
+
+### The three tiers of data
+
+| What | Where it lives | Who reads it |
 |---|---|---|
-| `note` | Catatan kerja sementara | ikut tier (12 jam di short) |
-| `fact` | Fakta tentang sistem, API, konfigurasi | 7 hari |
-| `lesson` | Pelajaran dari kesalahan | 7 hari |
-| `decision` | Keputusan beserta alasannya | 7 hari |
-| `procedure` | Langkah yang bisa diulang | 7 hari |
-| `cache` | Hasil pemeriksaan yang mahal (mis. OSV scan) | 7 hari |
+| **Facts** | the `items` table, tier `long` | injected into the prompt, read by `memory_recall` |
+| **Habits** | the `items` table, kind `habit`, plus built-in habits | injected into the prompt, read by `memory_habit` |
+| **Instructions** | this document | read by `memory_guides` |
 
-TTL final = `max(ttl_hours, minimum kind, default tier)`.
+A fact is something the world looks like. A habit is a way of working. An
+instruction is the policy that says which of the two to write and when.
 
-Contoh: `memory_write` dengan `tier: "short"`, `kind: "fact"` → TTL 7 hari,
-bukan 12 jam. `tier: "long"`, `kind: "note"` → TTL 365 hari.
+## 3. Tier, kind, and TTL
 
-## 3. Scope: supaya tidak salah sasaran
+`kind` sets a lifetime floor, because knowledge outlives the task that
+produced it:
 
-Setiap memori punya `project_id`. Scope diambil dari `location.project.id`
-opencode, yang merupakan hash dari lokasi workspace. Dua project dengan lokasi
-berbeda punya id berbeda, jadi memori satu project tidak pernah muncul di
-project lain.
+| `kind` | For | Minimum TTL |
+|---|---|---|
+| `note` | Working note | follows the tier (12 hours in short) |
+| `fact` | Fact about a system, API, or configuration | 7 days |
+| `lesson` | Lesson from a failure | 7 days |
+| `decision` | A decision and the reason behind it | 7 days |
+| `procedure` | Steps that can be repeated | 7 days |
+| `cache` | Result of an expensive check (an OSV scan, say) | 7 days |
+| `habit` | A standing instruction about how to work | 7 days |
 
-`scope: "global"` (hanya untuk tier `long`) menaruh memori di scope global:
-memo itu tersaji di semua project. Pakai ini hanya untuk fakta yang berlaku
-di mana saja — hasil OSV scan sebuah package, misalnya.
+The final TTL is `max(ttl_hours, kind floor, tier default)`. A `short`
+memory of kind `fact` lives 7 days, not 12 hours. A `long` memory of kind
+`note` lives 10 years. `ttl_hours` overrides the tier default but never the
+kind floor.
 
-Query selalu: `WHERE project_id = <project ini> OR project_id = 'global'`.
+## 4. Scope: so nothing lands on the wrong project
 
-## 4. Tool
+Every memory carries a `project_id`. The scope comes from opencode's
+`location.project.id`, which is a hash of the workspace path. Two workspaces
+have different ids, so a memory written in one project is never served in
+another.
 
-Ada tool tunggal dan tool bulk. Tool tunggal untuk satu memori, tool bulk
-untuk banyak memori sekaligus — batch masuk satu transaksi.
+`scope: "global"` (long tier only) puts the memory in every project. Use it
+only for facts that hold everywhere - the result of scanning one package
+version, a toolchain gotcha that is not tied to a codebase.
 
-| Tool | Untuk |
+`scope: "project"` (the default) keeps the memory inside this workspace.
+Everything about a specific codebase belongs here: its layout, its APIs, its
+decisions.
+
+Every query looks at: `WHERE project_id = <this project> OR project_id = 'global'`.
+
+## 5. Tools
+
+One tool per action, and a bulk version of each tool that changes something.
+The single tool for one memory, the bulk tool for many - the batch lands in
+one transaction.
+
+| Tool | For |
 |---|---|
-| `memory_guides` | membaca cara pakai plugin ini |
-| `memory_habit` | melihat habit yang ikut dengan task |
-| `memory_write` | menyimpan satu memori |
-| `memory_write_bulk` | menyimpan banyak memori sekaligus |
-| `memory_recall` | mencari memori |
-| `memory_feedback` | melaporkan hasil satu memori |
-| `memory_feedback_bulk` | melaporkan hasil banyak memori |
-| `memory_forget` | menghapus satu memori |
-| `memory_forget_bulk` | menghapus banyak memori sekaligus |
+| `memory_guides` | Reading how this plugin works |
+| `memory_habit` | Listing the habits that ride along with a task |
+| `memory_write` | Storing one memory |
+| `memory_write_bulk` | Storing many memories at once |
+| `memory_recall` | Searching memories |
+| `memory_feedback` | Reporting the outcome of one memory |
+| `memory_feedback_bulk` | Reporting the outcome of many memories |
+| `memory_forget` | Removing one memory |
+| `memory_forget_bulk` | Removing many memories at once |
 
 ### `memory_guides`
 
-Membaca cara pakai plugin ini. Isinya kebijakan yang diimplementasikan tool:
-kapan recall, kapan write, tier dan kind mana yang dipakai, apa yang dicari
-ranking, dan bagaimana feedback mengubahnya.
+Reads the policy the tools implement: when to recall, when to write, which
+tier and kind to use, what the ranking rewards, and how feedback changes it.
 
 ```json
 { "topic": "tiers" }
 ```
 
-| Field | Wajib | Arti |
+| Field | Required | Meaning |
 |---|---|---|
-| `topic` | tidak | `workflow` (default), `tiers`, `scope`, `search`, `feedback`, `habits`, `bulk`, `all` |
+| `topic` | no | `workflow` (default), `tiers`, `scope`, `search`, `feedback`, `habits`, `bulk`, `all` |
 
-Topic yang tidak dikenal jatuh ke `workflow` — bagian yang paling dibutuhkan
-pertama.
+An unknown topic falls back to `workflow` - the part an agent needs first.
 
 ### `memory_habit`
 
-Melihat habit yang ikut dengan task: instruksi singkat cara kerja.
+Lists the habits that ride along with a task: short standing instructions
+about how to work.
 
 ```json
 { "query": "commit the branch" }
 ```
 
-| Field | Wajib | Arti |
+| Field | Required | Meaning |
 |---|---|---|
-| `query` | tidak | Task-nya, untuk melihat habit mana yang cocok. Kosongkan untuk semua. |
+| `query` | no | The task, to see which habits apply. Leave it out for all of them. |
 
-Habit otomatis disuntik ke prompt setiap request yang cocok, sebelum blok
-memory. Yang bawaan:
+Habits are injected into the prompt automatically on every request they
+apply to, before the memory block. The built-in ones:
 
-| Habit | Kapan | Isi |
+| Habit | When | Content |
 |---|---|---|
-| Memory loop | selalu | Recall dulu sebelum kerja mahal yang pernah dikerjakan, tulis hanya yang mahal dipelajari, tutup loop dengan feedback |
-| Light task | task ringan | Task ringan dijawab lalu berhenti — tidak ada write, tidak ada feedback, tidak ada cleanup |
-| Git workflow | task menyebut git | Branch, commit semantic message, jangan push tanpa diminta |
-| Verify before done | task menyebut fix/bug/test/build | Jangan bilang selesai tanpa tool result setelah edit terakhir |
+| Memory loop | always | Recall before work that was done before and cost something. Write only what was expensive to learn. Close the loop with feedback. |
+| Light task | the task is light | A light task is answered and stopped. Nothing there is worth a memory - no write, no feedback, no cleanup. |
+| Git workflow | the task mentions git | Branch, semantic commit message, never push without being asked. |
+| Verify before done | the task mentions fix/bug/test/build | Do not report done without a tool result from after the last edit. |
 
-Maksimal tiga habit per request, totalnya dibatasi 600 karakter. Habis itu
-habit yang paling tidak cocok dibuang.
+At most three habits ride along, 600 characters in total. Past that, the
+least fitting habit is dropped.
 
-Menulis habit sendiri: memori dengan `kind: "habit"`. Title-nya nama
-habitnya, body-nya instruksinya, tags-nya kata yang membuatnya cocok.
+Writing a habit of your own: a memory of kind `habit`. The title is the
+name of the habit, the body is the instruction, the tags are the words that
+make it apply.
 
 ```json
 {
@@ -119,12 +209,13 @@ habitnya, body-nya instruksinya, tags-nya kata yang membuatnya cocok.
 }
 ```
 
-Body habit dipotong 240 karakter, jadi instruksi yang butuh paragraf bukan
-habit — itu dokumen yang biayanya dibayar tiap request.
+The body of a habit is cut to 240 characters. An instruction that needs a
+paragraph is not a habit - it is a document, and a document is paid for on
+every request.
 
 ### `memory_write`
 
-Menyimpan satu memori.
+Stores one memory.
 
 ```json
 {
@@ -138,32 +229,32 @@ Menyimpan satu memori.
 }
 ```
 
-| Field | Wajib | Arti |
+| Field | Required | Meaning |
 |---|---|---|
-| `title` | ya | Satu baris, nama memory itu |
-| `body` | ya | Isi memory: fakta, temuan, atau catatan |
-| `tier` | tidak | `short` (default) atau `long` |
-| `kind` | tidak | `note` (default), `fact`, `lesson`, `decision`, `procedure`, `cache` |
-| `tags` | tidak | Kata yang akan dipakai pencarian berikutnya |
-| `ttl_hours` | tidak | Menimpa TTL; minimum kind tetap berlaku |
-| `scope` | tidak | `project` (default) atau `global` (tier `long` saja) |
+| `title` | yes | One line naming the memory |
+| `body` | yes | The memory itself: the fact, the finding, the note |
+| `tier` | no | `short` (default) or `long` |
+| `kind` | no | `note` (default), `fact`, `lesson`, `decision`, `procedure`, `cache`, `habit` |
+| `tags` | no | Words the next search would use |
+| `ttl_hours` | no | Overrides the TTL; the kind floor still applies |
+| `scope` | no | `project` (default) or `global` (long tier only) |
 
-Kalau memori dengan isi yang sama sudah ada, tool mengembalikan
-`Already remembered as <id>. Nothing was written twice.` — tidak ada duplikat.
+If a memory with the same content already exists, the tool returns
+`Already remembered as <id>. Nothing was written twice.` - no duplicates.
 
 ### `memory_recall`
 
-Mencari memori.
+Searches memories.
 
 ```json
 { "query": "sqlite osv", "tier": "long", "limit": 5 }
 ```
 
-| Field | Wajib | Arti |
+| Field | Required | Meaning |
 |---|---|---|
-| `query` | tidak | Kata kunci. Kosongkan untuk melihat memori terbaru |
-| `tier` | tidak | `short` atau `long`; kosongkan untuk keduanya |
-| `limit` | tidak | Default 5, maksimum 20 |
+| `query` | no | The search words. Leave it out to see the most recent memories |
+| `tier` | no | `short` or `long`; leave it out for both |
+| `limit` | no | Default 5, maximum 20 |
 
 Output:
 
@@ -172,73 +263,73 @@ Output:
   v1.62.0, no advisory reported. Do not rescan.
 ```
 
-**`id` selalu ada di baris output.** `memory_forget` butuh id itu, dan agent
-yang tidak bisa mendapatkan id tidak bisa menghapus memori yang salah.
+**The `id` is always in the output line.** `memory_forget` needs it, and an
+agent that cannot get the id cannot remove a wrong memory.
 
-Pencarian: FTS5 dengan token `porter unicode61` (cocok kata utuh), dengan
-fallback trigram (cocok substring ≥3 karakter) kalau tidak ada kata utuh yang
-cocok.
+Search: FTS5 on whole words (`porter unicode61`), with a scan over the
+scoped rows as the fallback when no whole word matches - natural language
+rarely shares a whole token with a stored fact.
 
-Ranking: `relevansi bm25 + recency (half-life 60 hari) + reinforcement pakai
-(0.15 per pakai, half-life 45 hari, cap 12) + bobot feedback (half-life 90
-hari)`.
+Ranking: `bm25 relevance + recency (half-life 60 days) + usage reinforcement
+(0.15 per use, half-life 45 days, cap 12) + feedback weight (half-life 90
+days)`.
 
-Cap reinforcement sengaja tinggi (12, bukan 1.5). Dengan cap rendah, item
-yang dipanggil 20 kali skornya sama dengan item yang dipanggil 10 kali —
-sinyal "ini terus berguna" hilang, dan memori yang salah bisa tetap di ranking
-atas hanya karena sering muncul. Cap 12 membuat reinforce berarti, tapi
-pakai tidak pernah mengalahkan kecocokan itu sendiri.
+The reinforcement cap is deliberately high (12, not 1.5). With a low cap an
+item recalled twenty times scores the same as one recalled ten times - the
+signal "this keeps being useful" is lost, and a wrong memory can stay at
+the top of the ranking just because it keeps coming up. The cap of 12 makes
+the reinforcement mean something while never letting usage outweigh the
+match itself.
 
 ### `memory_feedback`
 
-Melaporkan bagaimana sebuah memori berakhir. Ini yang membuat memori membaik
-seiring waktu: memori yang salah didemoti, bukan dibiarkan menduduki ranking.
+Reports how a memory turned out. This is what makes memories improve over
+time: a wrong one gets demoted instead of being left at the top of the
+ranking.
 
 ```json
 { "id": "8f3a...", "outcome": "corrected", "correction": "the parser lives in internal/parser" }
 ```
 
-| Field | Wajib | Arti |
+| Field | Required | Meaning |
 |---|---|---|
-| `id` | ya | Id memori yang diberiumasukan |
-| `outcome` | ya | `useful`, `dead_end`, atau `corrected` |
-| `correction` | tidak | Jawaban yang benar, saat outcome `corrected`. Dicatat di balasan tool, **tidak** disimpan di store — tulis jawaban yang benar sebagai memori baru. |
+| `id` | yes | The id of the memory being rated |
+| `outcome` | yes | `useful`, `dead_end`, or `corrected` |
+| `correction` | no | The right answer, when the outcome is `corrected` |
 
-| Outcome | Efek |
+| Outcome | Effect |
 |---|---|
-| `useful` | menaikkan bobot +1.0 |
-| `dead_end` | menurunkan bobot -1.0 |
-| `corrected` | menurunkan bobot -3.0, menandai memori sebagai dikoreksi, dan **mengubah TTL-nya jadi 7 hari** |
+| `useful` | raises the weight by +1.0 |
+| `dead_end` | lowers the weight by -1.0 |
+| `corrected` | lowers the weight by -3.0, marks the memory as corrected, and **cuts its TTL to 7 days** |
 
-Bobot koreksi menua: semakin lama sejak dikoreksi, semakin kecil pengaruhnya,
-karena dunia bisa sudah berubah dan memorinya bisa jadi benar lagi. TTL 7 hari
-memastikan memori yang dikoreksi tidak langsung kedaluwarsa — tapi juga tidak
-bertahan tahun di posisi lamanya.
+The correction weight ages: the longer ago a memory was corrected, the less
+its demotion counts, because the world may have moved on and the memory may
+be right again. The 7-day TTL makes sure a corrected memory does not expire
+on the spot - and does not keep its old place for a year either.
 
-**Field `correction` tidak disimpan.** Store menyimpan demotasi dan TTL
-pendek, bukan teks koreksinya. Kalau jawaban yang benar itu penting, tulis
-sebagai memori baru (`kind: "fact"`) — itu yang dibaca sesi berikutnya.
+**The `correction` field is not stored.** The store keeps the demotion and
+the shortened life, not the text. If the right answer matters, write it as
+a new memory (`kind: "fact"`) - that is what the next session reads.
 
 ### `memory_forget`
 
-Menghapus satu memori.
+Removes one memory.
 
 ```json
 { "id": "8f3a..." }
 ```
 
-Mengembalikan `Removed <id>.` atau `No memory with id <id>.`
+Returns `Removed <id>.` or `No memory with id <id>.`
 
-Memori yang salah lebih buruk daripada tidak ada memori. Kalau sebuah temuan
-ternyata keliru, hapus — jangan dibiarkan.
+A wrong memory is worse than no memory. If a finding turns out to be wrong,
+remove it - do not leave it there.
 
-### Tool bulk
+### The bulk tools
 
-Tiga tool bulk: satu untuk menulis banyak memori sekaligus, satu untuk
-menghapus banyak, satu untuk melaporkan hasil banyak memori. Alasan_existsnya:
-agent yang menemukan lima fakta memanggil tool ini **satu kali**, bukan lima
-kali — seluruh batch masuk dalam **satu transaksi**, jadi biayanya satu
-tulis, bukan satu per memori.
+Three bulk tools, one for each way of changing memories. They exist for one
+reason: an agent that found five facts should call one tool, not five. The
+whole batch lands in one transaction, so it costs one write instead of five.
 
 #### `memory_write_bulk`
 
@@ -251,11 +342,11 @@ tulis, bukan satu per memori.
 }
 ```
 
-| Field | Wajib | Arti |
+| Field | Required | Meaning |
 |---|---|---|
-| `items` | ya | Array item; tiap item punya field yang sama dengan `memory_write` |
+| `items` | yes | Array of items; each takes the same fields as `memory_write` |
 
-Hasilnya:
+Result:
 
 ```
 Stored 2 memories in one transaction.
@@ -264,9 +355,9 @@ Stored 2 memories in one transaction.
 - 4d7b... was already remembered, not written again
 ```
 
-Item yang sudah ada tidak ditulis dua kali — dan deteksi duplikat juga
-berjalan di dalam satu batch, jadi dua item yang sama-sama dalam batch itu
-tidak dua-dua masuk.
+An item that already exists is not written twice - and the duplicate check
+also runs inside a batch, so two items that say the same thing do not both
+land.
 
 #### `memory_forget_bulk`
 
@@ -274,14 +365,14 @@ tidak dua-dua masuk.
 { "ids": ["8f3a...", "91c2...", "no-such-id"] }
 ```
 
-Hasilnya:
+Result:
 
 ```
 Removed 2 memories in one transaction.
 1 id was not found.
 ```
 
-Id yang tidak ada tidak menghentikan sisa batch.
+An id that is not there does not stop the rest of the batch.
 
 #### `memory_feedback_bulk`
 
@@ -294,7 +385,7 @@ Id yang tidak ada tidak menghentikan sisa batch.
 }
 ```
 
-Hasilnya:
+Result:
 
 ```
 Recorded 2 outcomes in one transaction.
@@ -302,16 +393,16 @@ Recorded 2 outcomes in one transaction.
 - 91c2...: -3
 ```
 
-Id yang tidak ada dilaporkan balik (`no memory with that id`) tanpa
-menghentikan sisa batch. Efek tiap outcome sama dengan `memory_feedback`
-tunggal: `useful` +1.0, `dead_end` -1.0, `corrected` -3.0 dan TTL item jadi
-7 hari.
+An id that is not there is reported back (`no memory with that id`) without
+stopping the rest of the batch. Each outcome has the same effect as the
+single `memory_feedback`: `useful` +1.0, `dead_end` -1.0, `corrected` -3.0
+and the item's TTL cut to 7 days.
 
-## 5. Yang disuntik ke prompt
+## 6. What goes into the prompt
 
-Tiap request ke model, plugin menambah dua bagian ke system prompt.
+Every request to the model gets two blocks in the system prompt.
 
-**Habit** dulu, karena itu cara kerja sebelum isi:
+**Habits** first, because that is how to work before what is known:
 
 ```
 ## Habits
@@ -320,65 +411,78 @@ Tiap request ke model, plugin menambah dua bagian ke system prompt.
 - Git workflow: Git: work on a branch, commit with a semantic message, and never push without being asked.
 ```
 
-Baris `## Habits` hanya muncul kalau ada habit yang cocok. Maksimal tiga
-baris, 600 karakter total.
+The `## Habits` block appears only when a habit fits. At most three lines,
+600 characters in total.
 
-Lalu **memori** — maksimal 6 memori yang paling relevan dengan pesan user
-terakhir:
+Then the **memory** block. It always carries the instruction, even when the
+store is empty - an agent that never sees the store never looks in it:
 
 ```
 ## Memory
+
+This session has a memory store. It holds what previous sessions found out, so read it before you answer instead of working from scratch: recall what is already known, and do not guess what a memory would say. Write back what was expensive to learn, and report the outcome of every memory you used - a memory that was wrong is worse than no memory.
 
 - [mem] OSV scan: modernc.org/sqlite: v1.62.0, no advisory reported. Do not rescan…
 - [note] plan in progress: read the schema first before touching the query
 ```
 
-`[mem]` = tier long, `[note]` = tier short. Penanda itu supaya model tahu
-mana yang berlaku besok dan mana yang hanya untuk sekarang.
+`[mem]` = long tier, `[note]` = short tier. The marker tells the model which
+of them still holds tomorrow and which only holds right now.
 
-Query untuk injection adalah **pesan user terakhir**, jadi memori yang
-disuntikkan adalah yang relevan dengan apa yang sedang ditanyakan.
+At most 6 memories are injected. The query for the injection is the **last
+user message**, so the memories that are injected are the ones relevant to
+what is being asked.
 
-## 6. Panel sidebar
+## 7. The sidebar panel
 
-Satu baris di footer sidebar:
+One line in the sidebar footer:
 
 ```
 🧠 12 mem · 3 note · 84K
 ```
 
-`mem` = item tier long yang belum kedaluwarsa, `note` = tier short, angka
-terakhir = ukuran file. Panel read-only: ia membuka file yang sama tanpa
-menulis, jadi tidak bisa lock tulisan server.
+`mem` = long tier items that have not expired, `note` = short tier, the
+last number = the size of the file. The panel is read-only: it opens the
+same file without writing, so it cannot lock the server's writes.
 
-## 7. Kapan recall, kapan write
+## 8. When to recall, when to write
 
-Aturan praktis untuk agent:
+Practical rules for an agent:
 
-1. **Recall dulu** sebelum operasi mahal yang pernah dikerjakan:
-   scan dependensi, baca API docs, cari file besar, jalankan test suite
-   panjang. Kalau memory-nya ada, pakai — jangan ulangi.
-2. **Write setelah** finding yang mahal selesai. `tier: "long"`,
-   `kind: "cache"`, `scope: "global"` kalau faktanya berlaku lintas project.
-3. **Write note** kalau sedang jalan dan perlu ingat sesuatu 12 jam ke depan:
-   rencana, path yang sudah dicek, pertanyaan yang belum terjawab.
-4. **Feedback** kalau sebuah memori ternyata berguna (`useful`), lead
-   nowhere (`dead_end`), atau salah (`corrected`). Memory yang salah lebih
-   buruk daripada tidak ada memori — laporkan, jangan dibiarkan.
-5. **Forget** kalau memori sudah tidak berlaku sama sekali.
-6. **Bulk** kalau lebih dari satu memori berubah: `memory_write_bulk`,
-   `memory_forget_bulk`, `memory_feedback_bulk`. Satu panggilan, satu
-   transaksi — lebih murah daripada tool tunggal yang dipanggil berulang.
+1. **Recall first** before an operation that was done before and cost
+   something: a dependency scan, an API lookup, a large file read, a long
+   test suite. If the memory is there, use it - do not repeat the work.
+2. **Write after** a finding that was expensive to get. `tier: "long"`,
+   `kind: "cache"`, `scope: "global"` when the fact holds across projects.
+3. **Write a note** when you are mid-task and need something 12 hours from
+   now: the plan, the paths already checked, the questions still open.
+4. **Feedback** when a memory turned out useful (`useful`), led nowhere
+   (`dead_end`), or was wrong (`corrected`). A wrong memory is worse than
+   no memory - report it, do not leave it.
+5. **Forget** when a memory no longer applies at all.
+6. **Bulk** when more than one memory changes: `memory_write_bulk`,
+   `memory_forget_bulk`, `memory_feedback_bulk`. One call, one transaction -
+   cheaper than the single tool called over and over.
 
-## 8. Integrasi ke skill pack atau agent lain
+## 9. Integration with a skill pack or another agent
 
-Plugin ini bukan MCP — tidak ada server MCP yang perlu dijalankan. Yang
-dibutuhkan agent lain hanya nama tool dan bentuk inputnya.
+This plugin is not MCP - there is no MCP server to run. Another agent needs
+the tool names and the shape of their inputs.
 
-### Daftarkan tool
+### Registering the tools
 
 ```ts
 const tools = [
+  {
+    name: "memory_guides",
+    input: { topic: '"workflow" | "tiers" | "scope" | "search" | "feedback" | "habits" | "bulk" | "all"' },
+    // -> the guide as text
+  },
+  {
+    name: "memory_habit",
+    input: { query: "string" },
+    // -> "- Memory loop: ..."
+  },
   {
     name: "memory_recall",
     input: { query: "string", tier: '"short" | "long"', limit: "number" },
@@ -390,7 +494,7 @@ const tools = [
       title: "string",
       body: "string",
       tier: '"short" | "long"',
-      kind: '"note" | "fact" | "lesson" | "decision" | "procedure" | "cache"',
+      kind: '"note" | "fact" | "lesson" | "decision" | "procedure" | "cache" | "habit"',
       tags: "string[]",
       ttl_hours: "number",
       scope: '"project" | "global"',
@@ -428,68 +532,52 @@ const tools = [
 ]
 ```
 
-### Kalau pakai MCP (untuk agent di luar opencode)
+### Outside opencode
 
-Tool ini hidup di dalam plugin opencode, jadi tidak bisa dipanggil sebagai
-MCP. Kalau agent lain butuh akses yang sama, dua jalan:
+The tools live inside the opencode plugin, so they cannot be called as MCP.
+An agent outside opencode has two roads:
 
-- **Dalam opencode**: pakai `memory_recall` / `memory_write` langsung.
-- **Di luar opencode**: pakai store yang ada (`aimem`), atau expose file
-  SQLite ini read-only lewat query SQL biasa:
+- **Inside opencode**: use `memory_recall` / `memory_write` directly.
+- **Outside opencode**: read the SQLite file with ordinary SQL:
 
 ```bash
 sqlite3 ~/.opencode/memories/memory.db \
   "SELECT tier, kind, title, body FROM items WHERE expires_at > unixepoch() AND project_id = 'global' LIMIT 10"
 ```
 
-### Skill pack devcode
+## 10. How the file is kept
 
-Aturan "recall dulu" di `agentic-memory.md` dan `aimem-knowledge-rule.md` bisa
-diarahkan ke tool ini:
+| Thing | What happens |
+|---|---|
+| Expired memories | Pruned when the plugin starts, every 15 minutes, and when it closes |
+| Write-ahead log | Folded back into the file (`wal_checkpoint(TRUNCATE)`) with each prune and at close |
+| Deleted rows | `VACUUM` at close gives the pages back |
+| Older files | Migrated in place: missing columns added, the old trigram index dropped, the search index rebuilt |
 
-- `aimem recall "<query>" --scope all` → `memory_recall({ query: "<query>" })`
-- `aimem remember "<title>" --body "<detail>"` → `memory_write({ title, body, tier: "long", kind: "fact" })`
-- `aimem feedback <id> useful` → `memory_feedback({ id, outcome: "useful" })`
-- `aimem feedback <id> dead_end` → `memory_feedback({ id, outcome: "dead_end" })`
-- `aimem feedback <id> corrected --correction "..."` →
-  `memory_feedback({ id, outcome: "corrected", correction: "..." })`
+The search index is a plain FTS5 table, not an external-content one. An
+external-content table keeps its index in step with the table by hand, and a
+hand-kept index that gets out of step makes SQLite fail the next write with
+`database disk image is malformed`. A plain table holds its own copy, so that
+failure cannot happen.
 
-Format entri tetap sama: judul satu kalimat, body berisi detail, tag 2-5.
+The substring fallback is a scan over the scoped rows, not an index. The
+trigram index it replaced was the biggest thing in the file - 1.36 MB of a
+2.1 MB database, because every three characters of every body were indexed
+twice.
 
-Perbedaan penting dari `aimem`: di sini `useful` dan `dead_end` **langsung
-menggeser ranking**, dan `corrected` juga mengubah TTL memori jadi 7 hari.
-Jadi `aimem feedback` tidak sekadar catatan historis — di sini itu menjadi
-sinyal yang dipakai.
+## 11. Environment variables
 
-### Untuk agent yang menulis plugin sendiri
-
-```ts
-import type { Plugin } from "@opencode/plugin"
-
-export const myPlugin: Plugin.Plugin = {
-  id: "my-plugin",
-  async setup(ctx) {
-    // ctx.location.project.id - hash lokasi workspace, scope untuk memory
-    // ctx.session.hook("context", ...) - tempat menyuntik konteks ke prompt
-    // ctx.tool.transform((editor) => editor.add(...)) - mendaftarkan tool
-    // ctx.ui.slot({ append: "sidebar.footer" }) - panel TUI
-  },
-}
-```
-
-## 9. Env var
-
-| Variabel | Default | Arti |
+| Variable | Default | Meaning |
 |---|---|---|
-| `OPENCODE_MEMORY_PATH` | `$HOME/.opencode/memories` | Folder tempat file memori berada |
+| `OPENCODE_MEMORY_PATH` | `$HOME/.opencode/memories` | Folder where the memory file lives |
 
-## 10. Yang tidak ada (sengaja)
+## 12. Deliberately not here
 
-- Embedding / vector search. FTS5 + trigram cukup, dan tidak perlu model
-  eksternal yang menambah dependensi.
-- Sinkronisasi antar mesin.
-- Panel TUI interaktif. Counter-nya read-only.
-- Integrasi ke store `aimem` yang sudah ada. Plugin ini punya file sendiri,
-  jadi store yang sudah ada tidak tersentuh.
-- Memori abadi. Semua item punya TTL; yang dipakai tetap hidup, yang tidak
-  dipakai dibersihkan.
+- Embedding / vector search. FTS5 plus a substring scan is enough, and it
+  needs no external model and no extra dependency.
+- Sync between machines.
+- An interactive TUI panel. The counter is read-only.
+- Integration with an existing memory store. This plugin has its own file,
+  so an existing store is left untouched.
+- Permanent memories. Every item has a TTL; what is used stays, what is not
+  used is cleaned up.

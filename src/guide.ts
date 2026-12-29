@@ -52,7 +52,7 @@ used is what keeps it alive. A memory nobody uses runs out and is pruned.
 | tier | For | TTL |
 |---|---|---|
 | short | working notes: plan in progress, paths found, open questions | 12 hours |
-| long | facts that stay true: a library's API, a project layout, an expensive scan result | 365 days |
+| long | facts that stay true: a library's API, a project layout, an expensive scan result | 3650 days (10 years) |
 
 \`kind\` sets a floor, because knowledge outlives the task that produced it:
 
@@ -64,10 +64,11 @@ used is what keeps it alive. A memory nobody uses runs out and is pruned.
 | decision | a decision and its reason | 7 days |
 | procedure | steps that can be repeated | 7 days |
 | cache | the result of an expensive check | 7 days |
+| habit | a standing instruction about how to work | 7 days |
 
 The final TTL is max(ttl_hours, kind floor, tier default). A "short" memory
 of kind "fact" lives 7 days, not 12 hours; a "long" memory of kind "note"
-lives 365 days. \`ttl_hours\` overrides the tier default but never the kind
+lives 10 years. \`ttl_hours\` overrides the tier default but never the kind
 floor.`,
 
   scope: `## Memory: scope
@@ -92,7 +93,7 @@ inherits.`,
   search: `## Memory: how a recall finds things
 
 Lookup is FTS5 on whole words (porter stemming, unicode61). If no whole
-word matches, it falls back to a trigram match, which finds a shared
+word matches, a scan over the scoped rows finds the items that share a
 substring of three characters or more. Natural language rarely shares a
 whole token with a stored fact, so the fallback is what makes recall work
 in practice.

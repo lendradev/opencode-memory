@@ -23,7 +23,7 @@ describe("the guide", () => {
 
   test("the topic names what the policy is", () => {
     expect(guide("tiers")).toContain("12 hours")
-    expect(guide("tiers")).toContain("365 days")
+    expect(guide("tiers")).toContain("10 years")
     expect(guide("scope")).toContain("global")
     expect(guide("search")).toContain("bm25")
     expect(guide("feedback")).toContain("dead_end")

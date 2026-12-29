@@ -132,6 +132,11 @@ export function createService(project_id: string, path: string): Service {
   const prune = () => {
     try {
       store.prune(Math.floor(Date.now() / 1000))
+      // The log grows with every write and is only folded back into the file
+      // when SQLite decides to. On a real file it reached 4 MB next to a
+      // 2 MB database. The prune runs every fifteen minutes, so the fold
+      // runs with it.
+      store.checkpoint()
     } catch {
       // A locked file is not a reason to break the session.
     }
@@ -370,10 +375,29 @@ export function createService(project_id: string, path: string): Service {
     close() {
       flush()
       if (pruneTimer) clearInterval(pruneTimer)
+      // The file is closed for good, so this is the moment to give back the
+      // space of the expired memories and to fold the write-ahead log back
+      // in. Without it the file only ever grows.
+      store.prune(Math.floor(Date.now() / 1000))
+      store.compact()
+      store.checkpoint()
       store.close()
     },
   }
 }
+
+/**
+ * The instruction that rides with the memory.
+ *
+ * The agent has to know the store is there, or it never looks. The text is
+ * one paragraph, and it says the three things that matter: the store is
+ * yours, read it before you answer, and close the loop when you are done.
+ */
+export const MEMORY_INSTRUCTION = `This session has a memory store. It holds what previous sessions
+found out, so read it before you answer instead of working from scratch:
+recall what is already known, and do not guess what a memory would say.
+Write back what was expensive to learn, and report the outcome of every
+memory you used - a memory that was wrong is worse than no memory.`
 
 /**
  * The digest of the memories: the lines that go into the prompt.

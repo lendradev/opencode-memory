@@ -1,28 +1,37 @@
 # opencode-memory
 
-Plugin memory untuk opencode. Dua lapis memori dalam **satu file SQLite**:
-memori jangka pendek (working notes yang agent tulis sendiri, TTL hitungan jam)
-dan memori jangka panjang (fakta/pelajaran yang bertahan berbulan-bulan, TTL
-bertahun). Plugin menyuntik ringkasan memori ke prompt tiap turn, memberi
-agent tool untuk menulis/membaca/menghapus memorinya sendiri, dan menampilkan
-statistik memori di sidebar TUI.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-blue.svg)](https://www.typescriptlang.org/)
+[![Bun](https://img.shields.io/badge/Bun-1.4-black.svg)](https://bun.sh/)
+[![opencode plugin](https://img.shields.io/badge/opencode-plugin-2.6.6%2B-blue.svg)](https://opencode.ai)
 
-Dokumentasi lengkap cara pakai: [`docs/USAGE.md`](docs/USAGE.md).
+Two-tier agent memory for [opencode](https://opencode.ai), in a single SQLite
+file. Short working notes and long-lived knowledge, injected into the prompt
+and counted in the sidebar.
 
-## Ringkas
+- **One file.** Everything lives in `~/.opencode/memories/memory.db`. No
+  server, no daemon, no network.
+- **Two tiers.** A note lasts 12 hours; knowledge lasts ten years. Both are
+  kept alive by being recalled, not by a flag.
+- **Scoped.** A memory belongs to the project that wrote it, or to every
+  project when it is marked global.
+- **Self-correcting.** Feedback moves memories up and down the ranking, so a
+  wrong one does not keep answering.
+- **Seven tools.** Write, recall, rate, and remove - singly or in bulk -
+  plus a guide and a habit list.
 
-| | |
-|---|---|
-| File memori | `$HOME/.opencode/memories/memory.db` (SQLite + FTS5) |
-| Short tier | working notes, 12 jam |
-| Long tier | fakta & pelajaran, 365 hari |
-| Knowledge (`fact`, `lesson`, `decision`, `procedure`, `cache`) | minimal 7 hari, apa pun tier-nya |
-| Habit (`habit`) | instruksi kerja yang ikut(task), minimal 7 hari, body dipotong 240 karakter |
-| Scope | project id opencode (hash lokasi workspace) |
-| Tool | `memory_guides`, `memory_habit`, `memory_write`, `memory_recall`, `memory_feedback`, `memory_forget` |
-| Tool bulk | `memory_write_bulk`, `memory_feedback_bulk`, `memory_forget_bulk` |
+## Table of contents
 
-## Pasang
+- [Install](#install)
+- [Use](#use)
+- [How it works](#how-it-works)
+- [Tools](#tools)
+- [Habits](#habits)
+- [Configuration](#configuration)
+- [Develop](#develop)
+- [License](#license)
+
+## Install
 
 ```bash
 git clone https://github.com/lendradev/opencode-memory.git \
@@ -30,30 +39,104 @@ git clone https://github.com/lendradev/opencode-memory.git \
 cd ~/.config/opencode/plugins/opencode-memory && bun install
 ```
 
-Daftarkan di dua tempat, karena plugin punya dua entrypoint:
+Register it in two places, because the plugin has two entry points:
 
 ```json
 // ~/.config/opencode/opencode.json
-{ "plugins": [{ "package": "<plugin-dir>" }] }
+{ "plugins": [{ "package": "/absolute/path/to/opencode-memory" }] }
 
 // ~/.config/opencode/cli.json
-{ "plugins": [{ "package": "<plugin-dir>" }] }
+{ "plugins": [{ "package": "/absolute/path/to/opencode-memory" }] }
 ```
 
-`<plugin-dir>` = folder tempat plugin dipasang, absolute path di mesin itu.
-
-`opencode.json` → tool + injeksi prompt. `cli.json` → panel sidebar.
+`opencode.json` gives you the tools and the prompt injection. `cli.json`
+gives you the sidebar panel.
 
 Restart opencode.
+
+## Use
+
+The plugin works on its own - the agent reads and writes its own memory
+through the tools, and the useful part of the memory goes into the prompt
+without being asked for.
+
+Ask the agent for what it already knows, or read it yourself:
+
+```
+memory_recall({ query: "sqlite osv" })
+```
+
+```
+- [long] OSV scan: modernc.org/sqlite (2026-12-26) id=8f3a...
+  v1.62.0, no advisory reported. Do not rescan.
+```
+
+The full guide is in [`docs/USAGE.md`](docs/USAGE.md).
+
+## How it works
+
+```mermaid
+flowchart TD
+    U[User asks something] --> HOOK["context hook<br/>(every request)"]
+    HOOK --> HAB["Habits<br/>max 3 lines"]
+    HOOK --> MEM["Memory digest<br/>max 6 memories"]
+    HAB --> P[System prompt]
+    MEM --> P
+    P --> Agent[Model]
+    Agent --> TOOLS[Agent tools]
+    TOOLS -->|write / forget / feedback| ITEMS[("items<br/>SQLite")]
+    ITEMS --> FTS[("items_fts<br/>FTS5 index")]
+    TOOLS -->|recall| FTS
+    FTS --> TOOLS
+```
+
+| Piece | What it does |
+|---|---|
+| `src/db.ts` | The schema, the migrations, and the file itself |
+| `src/store.ts` | The queries: search, ranking, duplicate check |
+| `src/service.ts` | The policy: tier, scope, TTL, the write queue |
+| `src/tools.ts` | The tools the agent calls |
+| `src/guide.ts` | The text `memory_guides` returns |
+| `src/habits.ts` | The habits that ride along with a task |
+| `src/tui.tsx` | The counter in the sidebar |
+
+## Tools
+
+| Tool | For |
+|---|---|
+| `memory_guides` | Reading how the plugin works |
+| `memory_habit` | Listing the habits that ride along with a task |
+| `memory_write` | Storing one memory |
+| `memory_write_bulk` | Storing many memories in one transaction |
+| `memory_recall` | Searching memories |
+| `memory_feedback` | Reporting the outcome of one memory |
+| `memory_feedback_bulk` | Reporting the outcome of many memories |
+| `memory_forget` | Removing one memory |
+| `memory_forget_bulk` | Removing many memories in one transaction |
+
+## Habits
+
+A habit is not a memory. A memory holds a fact about the world; a habit holds
+a way of working. The memory is asked for, the habit shows up.
+
+Habits are injected into the prompt on every request they apply to - at most
+three, 600 characters in total, each one a single line. Write your own as a
+memory of kind `habit`, and its tags decide which tasks it rides along with.
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENCODE_MEMORY_PATH` | `$HOME/.opencode/memories` | Folder where the memory file lives |
 
 ## Develop
 
 ```bash
 bun install
-bun test          # 62 test
+bun test          # 73 tests
 bun run typecheck # tsc --noEmit
 ```
 
-## Lisensi
+## License
 
-MIT
+[MIT](LICENSE)

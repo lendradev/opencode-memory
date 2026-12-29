@@ -10,7 +10,7 @@ import { SystemPart } from "@opencode/ai/effect"
 import type { Plugin } from "@opencode/plugin"
 import { formatHabits } from "./habits"
 import { memoryPath, projectScope } from "./paths"
-import { createService, type Service } from "./service"
+import { createService, MEMORY_INSTRUCTION, type Service } from "./service"
 import {
   forgetTool,
   forgetBulkTool,
@@ -49,9 +49,11 @@ export const memoryPlugin: Plugin.Plugin = {
       // the memory says what is known.
       const habits = formatHabits(service.habits(query))
       if (habits) parts.push(`## Habits\n\n${habits}`)
+      // The memory block always carries the instruction, even when the store
+      // is empty: an agent that never sees the store never looks in it.
       const digest = service.digest(query, DIGEST_LIMIT)
-      if (digest) parts.push(`## Memory\n\n${digest}`)
-      if (parts.length === 0) return
+      const memory = digest ? `${MEMORY_INSTRUCTION}\n\n${digest}` : MEMORY_INSTRUCTION
+      parts.push(`## Memory\n\n${memory}`)
       request.system.push(SystemPart.make(parts.join("\n\n")))
     })
     return () => {
